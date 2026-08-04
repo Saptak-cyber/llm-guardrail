@@ -1,0 +1,107 @@
+[project]
+name = "llm-guardrail"
+version = "0.1.0"
+description = "Security guardrail middleware for LLM applications: prompt-injection detection, reversible PII redaction, and bidirectional filtering."
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+license = { text = "MIT" }
+
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pyyaml>=6.0",
+    "watchfiles>=0.24",
+    "prometheus-client>=0.21",
+    # Tier 2 runs the classifier through onnxruntime directly.
+    # torch is deliberately NOT a dependency -- see tests/test_no_torch.py
+    "onnxruntime>=1.20",
+    "tokenizers>=0.20",
+    "huggingface-hub>=0.26",
+    "numpy>=1.26",
+    "anthropic>=0.40",
+]
+
+[project.optional-dependencies]
+# Unstructured PII (PERSON, LOCATION, ORG) needs a NER model. Structured PII
+# (cards, SSNs, emails, keys) is handled by validated recognizers in core with
+# no model download, so this stays optional.
+ner = ["presidio-analyzer>=2.2", "spacy>=3.8"]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "respx>=0.21",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML",
+]
+bench = ["datasets>=3.0", "scikit-learn>=1.5", "rich>=13.9"]
+
+[project.scripts]
+guardrail = "guardrail.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/guardrail"]
+# PEP 561: the package is fully annotated, so advertise it. Without this marker
+# type checkers silently ignore our annotations in downstream projects.
+artifacts = ["src/guardrail/py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+filterwarnings = ["error::DeprecationWarning:guardrail.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF", "ASYNC", "S", "BLE", "SLF"]
+ignore = [
+    "S101",   # assert is the point in tests, and used for invariants elsewhere
+    "BLE001", # broad excepts are deliberate at tier boundaries; each is annotated
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Ambiguous-Unicode rules (RUF001/2/3) are suppressed only where confusable
+# characters are the subject matter rather than a mistake: the homoglyph folding
+# table, the evasion test corpora, and the benchmark attack samples all must
+# contain real Cyrillic/fullwidth/zero-width characters to be meaningful.
+"src/guardrail/detect/normalize.py" = ["RUF001", "RUF002", "RUF003"]
+"src/guardrail/detect/tier1_rules.py" = ["RUF001", "RUF002", "RUF003"]
+"bench/corpus.py" = ["RUF001", "RUF002", "RUF003", "S101"]
+"tests/*" = [
+    "RUF001", "RUF002", "RUF003",
+    "S105", "S106", "S108",  # test fixtures contain fake secrets by design
+    "S603",                  # subprocess calls use sys.executable, not user input
+    "SLF001",                # tests reach into internals to force specific states
+]
+# `x` in benchmark prose is a genuine multiplication sign in rendered Markdown.
+"bench/*" = ["S101", "ASYNC240", "RUF001"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+disallow_untyped_defs = true
+files = ["src/guardrail"]
+# Strict applies to the library, which is what ships. Tests and benchmarks are
+# checked (see the override below) but not required to annotate every pytest
+# fixture parameter -- that produces noise rather than catching defects.
+
+[[tool.mypy.overrides]]
+module = ["onnxruntime.*", "tokenizers.*", "presidio_analyzer.*", "datasets.*", "sklearn.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*", "bench.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_decorators = false

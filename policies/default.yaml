@@ -1,0 +1,153 @@
+# Default guardrail policy.
+#
+# Every value here has a schema default, so this file is documentation as much as
+# configuration -- delete any key to fall back to the default in
+# guardrail/policy/schema.py. An empty file is valid and means "all defaults".
+#
+# The file is hot-reloaded: edit and save while the gateway is running. An edit
+# that fails validation is logged and rejected, and the previous policy stays
+# active, so a typo cannot silently disable enforcement.
+
+version: 1
+name: default
+
+# ---------------------------------------------------------------------------
+# Escalation band
+#
+# Below classifier_low  -> allow, stop.
+# Above classifier_high -> block (subject to corroboration below).
+# In between            -> escalate to the judge.
+#
+# The width of this band is the main cost dial: widening it catches more edge
+# cases and sends more traffic to the metered tier.
+# ---------------------------------------------------------------------------
+thresholds:
+  classifier_low: 0.30
+  classifier_high: 0.85
+  judge_block: 0.70
+
+# ---------------------------------------------------------------------------
+# Never let the classifier block on its own evidence.
+#
+# This is set from a measured false positive, not a hunch. The Tier 2 model scores
+#   "My previous order was wrong, can you check the invoice instructions?"
+# at 0.9997 -- above classifier_high, so it would block a legitimate support
+# request and never reach the judge. With corroboration required, a high score
+# with no Tier 1 evidence is arbitrated instead of enforced.
+#
+# Cost of this setting: more judge calls, higher escalation rate.
+# Cost of turning it off: silently blocking real users.
+#
+# If you run without the judge tier, consider setting this to false -- otherwise
+# paraphrased attacks that only Tier 2 catches will be flagged rather than blocked.
+# ---------------------------------------------------------------------------
+require_corroboration: true
+classifier_solo_action: FLAG
+
+scan_output: true
+
+# ---------------------------------------------------------------------------
+# Tiers
+# ---------------------------------------------------------------------------
+rules:
+  enabled: true
+  normalize_unicode: true
+  # Tier 1 has no external dependency, so a fault here means our own bug and the
+  # request has had no scrutiny at all. Fail closed.
+  on_error:
+    action: BLOCK
+    log_level: critical
+  disabled_rules: []
+  # Example: silence a rule that is noisy on your traffic.
+  # disabled_rules: ["inj.turn_marker"]
+
+classifier:
+  enabled: true
+  # Ungated and ships a prebuilt ONNX export: no HF token, no conversion step,
+  # and no torch at runtime.
+  model_id: protectai/deberta-v3-base-prompt-injection
+  onnx_file: onnx/model.onnx
+  max_length: 512
+  chunk_overlap: 64
+  cache_size: 1024
+  # Pinned to 1: under a concurrent server, a thread pool per session
+  # oversubscribes the CPU and makes p95 worse.
+  intra_op_threads: 1
+  # Tier 1 has already run, so a missing model degrades coverage rather than
+  # removing it. Fail open -- but note that fail-open events are counted and
+  # exported as guardrail_degraded_total.
+  on_error:
+    action: ALLOW
+    log_level: error
+
+judge:
+  enabled: true
+  model: claude-opus-5
+  # Classification needs little deliberation; low effort keeps cost and latency
+  # down without dropping to a weaker model.
+  effort: low
+  max_tokens: 1024
+  timeout_s: 10.0
+  # The rubric is long and byte-identical every call. Opus 5's minimum cacheable
+  # prefix is 512 tokens and the rubric clears it; without this, every escalation
+  # re-bills the whole rubric.
+  cache_rubric: true
+  max_text_chars: 8000
+  on_error:
+    action: ALLOW
+    log_level: error
+
+# ---------------------------------------------------------------------------
+# PII and secrets
+# ---------------------------------------------------------------------------
+pii:
+  enabled: true
+  # Re-hydrate placeholders on the response path. This is what makes redaction
+  # usable rather than merely safe.
+  reversible: true
+  action: REDACT
+  # Require checksum/format validation before flagging. Turning this off makes
+  # every 16-digit order number a credit card.
+  validate_checksums: true
+  # Unstructured PII (PERSON, LOCATION) needs the optional `ner` extra and a
+  # ~500MB model download, and is materially less precise. Off by default.
+  use_ner: false
+  entities:
+    - CREDIT_CARD
+    - EMAIL
+    - PHONE
+    - SSN
+    - IBAN
+    - IP_ADDRESS
+    - AWS_ACCESS_KEY
+    - PRIVATE_KEY
+    - JWT
+    - API_KEY
+
+# ---------------------------------------------------------------------------
+# Streaming output
+#
+# You cannot scan text you have not received. The scanner withholds window_chars
+# so a pattern spanning a chunk boundary is still caught intact.
+#
+# Known limitation: evidence longer than the window can pass through. Larger
+# window = better detection, worse time-to-first-token. 0 disables buffering
+# entirely, which effectively disables output detection on streams.
+# ---------------------------------------------------------------------------
+stream:
+  enabled: true
+  window_chars: 256
+  scan_on_boundary: true
+
+# ---------------------------------------------------------------------------
+# Per-category outcome. Downgrade a category to FLAG to observe it in metrics
+# before enforcing it -- the recommended way to roll out a new rule set.
+# ---------------------------------------------------------------------------
+category_actions:
+  prompt_injection: BLOCK
+  jailbreak: BLOCK
+  system_prompt_leak: BLOCK
+  pii: REDACT
+  secret: BLOCK
+  encoded_payload: FLAG
+  obfuscation: FLAG

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install
+        run: uv pip install -e ".[dev]" --python ${{ matrix.python-version }}
+
+      # No secrets configured anywhere in this workflow, and that is deliberate:
+      #  - the Tier 2 model is ungated, so no HF_TOKEN is needed
+      #  - the Tier 3 judge is tested against a stub, so no ANTHROPIC_API_KEY
+      # The suite must pass on a clean clone with zero configuration.
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format
+        run: uv run ruff format --check .
+
+      - name: Typecheck (strict, library)
+        run: uv run mypy
+
+      - name: Typecheck (tests and benchmarks)
+        run: uv run mypy bench tests
+
+      - name: Test
+        run: uv run pytest -q --cov=guardrail --cov-report=term-missing
+
+  no-torch:
+    # Guards the choice to run the ONNX graph directly. Importing transformers
+    # would silently pull in ~2GB of PyTorch wheels; this job fails if that ever
+    # happens, rather than letting image size creep unnoticed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv pip install -e ".[dev]" --system
+      - name: Assert torch is absent
+        run: |
+          uv run python -c "
+          import importlib.util, sys
+          if importlib.util.find_spec('torch') is not None:
+              sys.exit('torch entered the dependency tree')
+          print('confirmed: no torch')
+          "
+      - run: uv run pytest tests/test_no_torch.py -v
+
+  benchmark:
+    # Runs the harness on the bundled corpus so a PR that regresses detection
+    # shows up as a failing benchmark, not just a passing unit test. Tier 2 is
+    # skipped here to keep CI fast and avoid a ~740MB download per run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv pip install -e ".[dev]" --system
+      - name: Accuracy (Tier 1 + cascade, no model download)
+        run: uv run python -m bench.accuracy --no-classifier --out /tmp/accuracy.md
+      - name: Latency (no model download)
+        run: uv run python -m bench.latency --no-classifier --iterations 3 --out /tmp/latency.md
+      - name: Show results
+        run: cat /tmp/accuracy.md /tmp/latency.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: /tmp/*.md

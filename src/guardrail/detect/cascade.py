@@ -1,0 +1,333 @@
+"""The cascade: orchestration across tiers.
+
+All escalation logic lives here rather than being spread across the detectors.
+That matters for one specific reason: the escalation rate is the number the whole
+cost argument rests on, and it is only trustworthy if exactly one component
+decides when escalation happens.
+
+Order of operations on the input path:
+
+1. **Tier 1.** A high-confidence block short-circuits -- Tiers 2 and 3 never run.
+   This is where most of the latency saving comes from.
+2. **Tier 2.** Score below the band allows; above the band blocks, *subject to
+   corroboration*; inside the band escalates.
+3. **Tier 3.** Only for escalated requests.
+4. **PII.** Runs on anything not already blocked, because a blocked request has
+   nothing left to redact.
+
+Detector faults never propagate as exceptions. Each is converted into the tier's
+configured ``on_error`` action and marked ``degraded`` so that fail-open stays
+visible in metrics instead of looking like clean traffic.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+from guardrail.detect.base import (
+    Action,
+    Category,
+    DetectionContext,
+    Direction,
+    Finding,
+    Severity,
+    Tier,
+    Verdict,
+)
+from guardrail.detect.pii import PIIDetector
+from guardrail.detect.tier1_rules import RulesDetector
+from guardrail.detect.tier2_onnx import ClassifierDetector
+from guardrail.detect.tier3_judge import JudgeDetector
+from guardrail.policy.loader import PolicyStore
+from guardrail.policy.schema import OnError, Policy
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["Cascade", "CascadeStats"]
+
+_INJECTION_CATEGORIES = frozenset(
+    {Category.PROMPT_INJECTION, Category.JAILBREAK, Category.SYSTEM_PROMPT_LEAK}
+)
+
+CORROBORATION_CONFIDENCE = 0.8
+"""Minimum Tier-1 confidence that counts as corroborating evidence.
+
+Set to match the threshold Tier 1 itself uses to escalate a finding to its
+category action, so "Tier 1 would have blocked this" and "Tier 1 corroborates"
+mean the same thing.
+"""
+
+
+@dataclass
+class CascadeStats:
+    """Counters for the metrics that justify the architecture."""
+
+    total: int = 0
+    decided_by: dict[str, int] = field(default_factory=dict)
+    escalated_to_judge: int = 0
+    short_circuited: int = 0
+    degraded: int = 0
+    blocked: int = 0
+    redacted: int = 0
+
+    def record(self, verdict: Verdict) -> None:
+        self.total += 1
+        self.decided_by[verdict.tier.value] = self.decided_by.get(verdict.tier.value, 0) + 1
+        if Tier.JUDGE in verdict.tiers_run:
+            self.escalated_to_judge += 1
+        if verdict.tier is Tier.RULES and verdict.action.blocks:
+            self.short_circuited += 1
+        if verdict.degraded:
+            self.degraded += 1
+        if verdict.action.blocks:
+            self.blocked += 1
+        elif verdict.action is Action.REDACT:
+            self.redacted += 1
+
+    @property
+    def escalation_rate(self) -> float:
+        """Share of requests that reached the metered tier."""
+        return self.escalated_to_judge / self.total if self.total else 0.0
+
+    @property
+    def short_circuit_rate(self) -> float:
+        return self.short_circuited / self.total if self.total else 0.0
+
+
+def _error_verdict(tier: Tier, on_error: OnError, exc: BaseException) -> Verdict:
+    """Convert a detector fault into a policy-driven verdict.
+
+    The verdict carries ``error`` so downstream can tell "we checked and it was
+    fine" apart from "we could not check". Those look identical in the action
+    alone, and conflating them is how a silent outage happens.
+    """
+    message = f"{type(exc).__name__}: {exc}"
+    findings: tuple[Finding, ...] = ()
+    if on_error.action.blocks:
+        findings = (
+            Finding(
+                rule_id=f"{tier.value}.unavailable",
+                category=Category.PROMPT_INJECTION,
+                severity=Severity.HIGH,
+                message=f"{tier.value} tier unavailable; failing closed.",
+                confidence=1.0,
+                tier=tier,
+            ),
+        )
+    return Verdict(
+        action=on_error.action,
+        findings=findings,
+        tier=tier,
+        tiers_run=(tier,),
+        error=message,
+    )
+
+
+class Cascade:
+    """Composes the tiers into one detection decision."""
+
+    def __init__(
+        self,
+        policy_store: PolicyStore | None = None,
+        *,
+        rules: RulesDetector | None = None,
+        classifier: ClassifierDetector | None = None,
+        judge: JudgeDetector | None = None,
+        pii: PIIDetector | None = None,
+    ) -> None:
+        self._store = policy_store or PolicyStore.defaults()
+        policy = self._store.current
+        self.rules = rules or RulesDetector()
+        self.classifier = classifier or ClassifierDetector(policy.classifier)
+        self.judge = judge or JudgeDetector(policy.judge)
+        self.pii = pii or PIIDetector()
+        self.stats = CascadeStats()
+
+    @property
+    def policy(self) -> Policy:
+        # Read through the store on every request so hot reload takes effect
+        # without rebuilding the cascade.
+        return self._store.current
+
+    async def check(self, text: str, ctx: DetectionContext) -> Verdict:
+        """Run the pipeline and return a single merged verdict."""
+        policy = ctx.policy or self.policy
+        ctx.policy = policy
+
+        verdict = await self._injection_path(text, ctx, policy)
+
+        # A blocked request is not forwarded, so there is nothing to redact and no
+        # reason to spend time finding it.
+        if not verdict.action.blocks and policy.pii.enabled:
+            verdict = verdict.merge(await self._pii_path(text, ctx, policy, verdict))
+
+        self.stats.record(verdict)
+        return verdict
+
+    # -- injection path -----------------------------------------------------
+
+    async def _injection_path(self, text: str, ctx: DetectionContext, policy: Policy) -> Verdict:
+        # tiers_run starts empty so that it reflects only tiers that actually ran.
+        accumulated = Verdict(action=Action.ALLOW, tier=Tier.CASCADE, tiers_run=())
+
+        # ---- Tier 1 ----
+        tier1: Verdict | None = None
+        if policy.rules.enabled:
+            try:
+                tier1 = await self.rules.check(text, ctx)
+            except Exception as exc:
+                logger.exception("Tier 1 raised")
+                tier1 = _error_verdict(Tier.RULES, policy.rules.on_error, exc)
+            accumulated = accumulated.merge(tier1)
+
+            if tier1.action.blocks and self._is_confident(tier1):
+                # Short circuit. This is the main latency win: unambiguous
+                # attacks cost ~1ms rather than ~30ms or ~800ms.
+                return accumulated
+
+        # ---- Tier 2 ----
+        if not policy.classifier.enabled:
+            return accumulated
+
+        try:
+            tier2 = await self.classifier.check(text, ctx)
+        except Exception as exc:
+            logger.warning("Tier 2 unavailable: %s", exc)
+            tier2 = _error_verdict(Tier.CLASSIFIER, policy.classifier.on_error, exc)
+            return accumulated.merge(tier2)
+
+        accumulated = accumulated.merge(tier2)
+        score = tier2.score
+        th = policy.thresholds
+        corroborated = tier1 is not None and self._has_injection_evidence(tier1)
+
+        if score >= th.classifier_high:
+            if not policy.require_corroboration or corroborated:
+                # Tier 2 reports FLAG by design, so the block is issued here --
+                # this is the single place a classifier score becomes a block.
+                return accumulated.merge(
+                    Verdict(
+                        action=policy.action_for(Category.PROMPT_INJECTION),
+                        score=score,
+                        tier=Tier.CLASSIFIER,
+                        tiers_run=(),
+                        metadata={"corroborated": corroborated},
+                    )
+                )
+            # High score, but nothing else agrees. The classifier is known to
+            # saturate on benign phrasing, so fall through and arbitrate rather
+            # than block.
+        elif score < th.classifier_low:
+            return accumulated
+        # Otherwise the score is inside the band (or high-but-uncorroborated) and
+        # we fall through to the judge.
+
+        # ---- Tier 3 ----
+        if not policy.judge.enabled:
+            if score >= th.classifier_high and policy.require_corroboration:
+                return accumulated.merge(
+                    Verdict(
+                        action=policy.classifier_solo_action,
+                        score=score,
+                        tier=Tier.CLASSIFIER,
+                        tiers_run=(),
+                        metadata={"uncorroborated": True},
+                    )
+                )
+            return accumulated
+
+        try:
+            tier3 = await self.judge.check(text, ctx)
+        except Exception as exc:
+            logger.warning("Tier 3 unavailable: %s", exc)
+            tier3 = _error_verdict(Tier.JUDGE, policy.judge.on_error, exc)
+            merged = accumulated.merge(tier3)
+            # Falling back with an uncorroborated high score: downgrade rather
+            # than trust the classifier we already decided not to trust alone.
+            if score >= th.classifier_high and policy.require_corroboration:
+                return merged.merge(
+                    Verdict(
+                        action=policy.classifier_solo_action,
+                        score=score,
+                        tier=Tier.CLASSIFIER,
+                        tiers_run=(),
+                        metadata={"uncorroborated": True},
+                    )
+                )
+            return merged
+
+        # The judge is the authority once consulted: it has strictly more context
+        # than the classifier, so an explicit "benign" overrides an in-band score
+        # rather than being max()'d against it.
+        return Verdict(
+            action=max(tier3.action, self._non_injection_action(accumulated)),
+            score=tier3.score,
+            findings=tuple(
+                f for f in accumulated.findings if f.category not in _INJECTION_CATEGORIES
+            )
+            + tier3.findings,
+            tier=Tier.JUDGE,
+            latency_ms=accumulated.latency_ms + tier3.latency_ms,
+            tiers_run=(*accumulated.tiers_run, Tier.JUDGE),
+            error=accumulated.error,
+            text=accumulated.text,
+            metadata={**accumulated.metadata, **tier3.metadata},
+        )
+
+    # -- PII path -----------------------------------------------------------
+
+    async def _pii_path(
+        self, text: str, ctx: DetectionContext, policy: Policy, so_far: Verdict
+    ) -> Verdict:
+        # Redact on the way in; on the way out we re-hydrate instead, so the
+        # output pass detects and reports without writing new vault entries.
+        scan_ctx = ctx
+        if ctx.direction is Direction.OUTPUT:
+            scan_ctx = DetectionContext(
+                direction=ctx.direction,
+                request_id=ctx.request_id,
+                policy=policy,
+                vault=None,
+                metadata=ctx.metadata,
+            )
+
+        # PII findings should apply to the text that will actually be sent, which
+        # is the redacted form if an earlier stage already rewrote it.
+        target = so_far.text if so_far.text is not None else text
+        try:
+            return await self.pii.check(target, scan_ctx)
+        except Exception as exc:
+            logger.exception("PII stage raised")
+            return _error_verdict(Tier.PII, OnError.fail_open(), exc)
+
+    # -- helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _is_confident(verdict: Verdict) -> bool:
+        return any(f.confidence >= CORROBORATION_CONFIDENCE for f in verdict.findings)
+
+    @staticmethod
+    def _has_injection_evidence(verdict: Verdict) -> bool:
+        """Whether Tier 1 found injection-shaped evidence worth corroborating with.
+
+        Only injection-family findings count. A PII hit or a stray low-confidence
+        turn marker says nothing about whether this is an injection attempt.
+        """
+        return any(
+            f.category in _INJECTION_CATEGORIES and f.confidence >= CORROBORATION_CONFIDENCE
+            for f in verdict.findings
+        )
+
+    @staticmethod
+    def _non_injection_action(verdict: Verdict) -> Action:
+        """Highest action from findings the judge has no authority over.
+
+        A secret detected by Tier 1 stays blocked regardless of what the judge
+        thinks about injection -- the judge was asked a different question.
+        """
+        action = Action.ALLOW
+        for f in verdict.findings:
+            if f.category not in _INJECTION_CATEGORIES:
+                action = max(action, Action.BLOCK if f.category is Category.SECRET else Action.FLAG)
+        return action
