@@ -152,7 +152,7 @@ class RateLimiter:
 
 
 def _client_key(request: Request) -> str:
-    # Behind a hosting proxy (as on Hugging Face Spaces) the peer is the proxy, so
+    # Behind a hosting proxy or load balancer the peer is the proxy, so
     # use the first X-Forwarded-For hop. It is spoofable, which is acceptable for a
     # courtesy rate limit and nothing else.
     forwarded = request.headers.get("x-forwarded-for")

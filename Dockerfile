@@ -10,7 +10,7 @@ FROM python:3.13-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.9.29 /uv /uvx /bin/
 
-# Hugging Face Spaces runs containers as uid 1000; use the same everywhere.
+# Run as an unprivileged user (uid 1000, which several container hosts expect).
 RUN useradd --create-home --uid 1000 app
 USER app
 WORKDIR /home/app/llm-guardrail

@@ -24,6 +24,10 @@ dependencies = [
     "anthropic>=0.40",
 ]
 
+[project.urls]
+Repository = "https://github.com/Saptak-cyber/llm-guardrail"
+Releases = "https://github.com/Saptak-cyber/llm-guardrail/releases"
+
 [project.optional-dependencies]
 # Unstructured PII (PERSON, LOCATION, ORG) needs a NER model. Structured PII
 # (cards, SSNs, emails, keys) is handled by validated recognizers in core with
