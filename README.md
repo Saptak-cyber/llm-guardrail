@@ -45,7 +45,7 @@ the LLM on one request in five.
   [→](#what-development-actually-found)
 
 ```
-409 tests · 87% coverage · mypy --strict · ruff · CI on Python 3.11–3.14 · judge works with any LLM provider
+433 tests · 87% coverage · mypy --strict · ruff · CI on Python 3.11–3.14 · judge works with any LLM provider
 ```
 
 ---
@@ -226,7 +226,7 @@ From source:
 
 ```bash
 uv sync --extra dev                 # locked versions
-uv run pytest                       # 409 tests, ~2s, no network, no credentials
+uv run pytest                       # 433 tests, ~2s, no network, no credentials
 uv run uvicorn guardrail.proxy.app:app --port 8080
 ```
 
@@ -417,16 +417,18 @@ Measure a model on the benchmark with `bench.judge_replay live --model <name>`
 ## Testing
 
 ```bash
-uv run pytest                  # 409 tests, ~2s, 87% coverage
+uv run pytest                  # 433 tests, ~2s, 87% coverage
 uv run mypy                    # strict, library
 uv run ruff check .
 ```
 
 Beyond ordinary unit tests, the suite pins down a few things specifically:
 
-- **`test_redos.py`** — 12 pathological inputs against a wall-clock budget, plus a
-  static check that no rule uses an unbounded quantifier. A security component that
-  can be stalled by its own input *is* the outage.
+- **`test_redos.py`** — 12 pathological inputs, each checked for **linear scaling**
+  (double the input, at most ~3× the time — catastrophic backtracking is quadratic
+  or worse), a 1-second ceiling, and a static check that no rule uses an unbounded
+  quantifier. A security component that can be stalled by its own input *is* the
+  outage.
 - **`test_no_torch.py`** — asserts the dependency tree stays torch-free and that
   importing Tier 2 neither loads the model nor imports `onnxruntime`.
 - **False-positive traps** — order numbers, tracking codes, placeholder SSNs and
@@ -470,7 +472,14 @@ Kept here because the bugs are more interesting than the features:
 9. **`scan_on_boundary` didn't do what it said.** Its docstring promised a
    full-cascade scan at paragraph boundaries. The stream scanner only ever ran
    Tier 1. It now runs the full output path there.
-10. **The real-corpus benchmark silently ran on the 40 bundled samples.** A
+10. **CI had never passed, and its ReDoS test measured the wrong thing.** The
+    install step ran `uv pip install` with no virtualenv, so every job failed
+    before testing anything. Once fixed, the ReDoS test failed on a slow runner:
+    283 ms against a 250 ms budget, because six new (linear) rules made the worst
+    case 30% slower. A wall-clock budget measures the runner, not the regex. The
+    test now checks that doubling the input roughly doubles the time — it passes
+    the real rules at 2.1× and catches a deliberately quadratic one at 3.9×.
+11. **The real-corpus benchmark silently ran on the 40 bundled samples.** A
     `datasets`/`huggingface_hub` version clash raised `ImportError` from inside the
     package, which the loader reported as "not installed" before falling back. It now
     says which of the two happened, and `bench.judge_replay` refuses to score a
