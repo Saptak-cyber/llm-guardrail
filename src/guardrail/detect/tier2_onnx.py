@@ -23,8 +23,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import threading
-from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,6 +39,7 @@ from guardrail.detect.base import (
     Timer,
     Verdict,
 )
+from guardrail.detect.cache import LRU
 from guardrail.policy.schema import ClassifierTierConfig, Policy
 
 if TYPE_CHECKING:
@@ -50,6 +49,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = ["ClassifierDetector", "ModelUnavailableError"]
+
+
+_MAX_CHARS = 200_000
+"""Characters tokenized per input (head and tail kept). Far more than
+``max_windows`` windows can cover; it only bounds tokenizer time on huge bodies."""
 
 
 class ModelUnavailableError(RuntimeError):
@@ -67,49 +71,6 @@ def _softmax(logits: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.floating[A
     return result
 
 
-class _LRU:
-    """Tiny bounded LRU keyed by content hash.
-
-    Worth having because real traffic repeats: the same system prompt, the same
-    boilerplate, retries of the same request. Keyed on a digest rather than the
-    text so the cache holds no plaintext -- it may be scanning PII.
-    """
-
-    __slots__ = ("_data", "_lock", "hits", "maxsize", "misses")
-
-    def __init__(self, maxsize: int) -> None:
-        self.maxsize = maxsize
-        self._data: OrderedDict[str, float] = OrderedDict()
-        self._lock = threading.Lock()
-        self.hits = 0
-        self.misses = 0
-
-    def get(self, key: str) -> float | None:
-        if self.maxsize == 0:
-            return None
-        with self._lock:
-            if key not in self._data:
-                self.misses += 1
-                return None
-            self._data.move_to_end(key)
-            self.hits += 1
-            return self._data[key]
-
-    def put(self, key: str, value: float) -> None:
-        if self.maxsize == 0:
-            return
-        with self._lock:
-            self._data[key] = value
-            self._data.move_to_end(key)
-            while len(self._data) > self.maxsize:
-                self._data.popitem(last=False)
-
-    @property
-    def hit_rate(self) -> float:
-        total = self.hits + self.misses
-        return self.hits / total if total else 0.0
-
-
 class ClassifierDetector:
     """ONNX-backed injection classifier."""
 
@@ -124,7 +85,16 @@ class ClassifierDetector:
         self._injection_index: int = 1
         self._load_lock = asyncio.Lock()
         self._load_error: str | None = None
-        self._cache = _LRU(self._cfg.cache_size)
+        self._cache: LRU[float] = LRU(self._cfg.cache_size)
+        self._prefix_ids: list[int] = []
+        self._suffix_ids: list[int] = []
+        self._pad_id = 0
+
+    @property
+    def config(self) -> ClassifierTierConfig:
+        """The config this detector was built from. The cascade compares it with
+        the live policy to rebuild the detector after a hot reload."""
+        return self._cfg
 
     # -- loading ------------------------------------------------------------
 
@@ -186,7 +156,18 @@ class ClassifierDetector:
 
         session = ort.InferenceSession(onnx_path, opts, providers=["CPUExecutionProvider"])
         tokenizer = Tokenizer.from_file(tok_path)
-        tokenizer.enable_truncation(max_length=self._cfg.max_length)
+        # No truncation and no padding: _windows() does the chunking. This used to
+        # enable truncation at max_length, which silently made the chunking dead
+        # code -- every input was cut to its first window, so an injection after
+        # the first ~512 tokens of a long document was never scored.
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        # The special tokens this model expects around one sequence (for DeBERTa,
+        # [CLS] ... [SEP]), read from the tokenizer rather than hardcoded.
+        specials = tokenizer.encode("").ids
+        self._prefix_ids = specials[:1]
+        self._suffix_ids = specials[1:]
+        self._pad_id = tokenizer.token_to_id("[PAD]") or 0
 
         # Resolve which logit index means "injection" from the model's own
         # id2label rather than assuming index 1. Getting this backwards inverts
@@ -237,9 +218,18 @@ class ClassifierDetector:
 
     # -- inference ----------------------------------------------------------
 
-    def _feed(self, ids: list[int], mask: list[int]) -> dict[str, npt.NDArray[np.int64]]:
-        batch_ids = np.asarray([ids], dtype=np.int64)
-        batch_mask = np.asarray([mask], dtype=np.int64)
+    def _feed(self, windows: list[list[int]]) -> dict[str, npt.NDArray[np.int64]]:
+        """Build one batch from ``windows``, right-padded with an attention mask.
+
+        Padded positions get mask 0, so they do not change any row's logits: a
+        window scores the same alone or batched with longer ones.
+        """
+        width = max(len(w) for w in windows)
+        batch_ids = np.full((len(windows), width), self._pad_id, dtype=np.int64)
+        batch_mask = np.zeros((len(windows), width), dtype=np.int64)
+        for row, w in enumerate(windows):
+            batch_ids[row, : len(w)] = w
+            batch_mask[row, : len(w)] = 1
         feed: dict[str, npt.NDArray[np.int64]] = {}
         # Only pass inputs this graph actually declares. DeBERTa exports vary in
         # whether token_type_ids survives the export, and passing an undeclared
@@ -259,27 +249,44 @@ class ClassifierDetector:
         one paragraph of a long document should score high for the whole document,
         and averaging would dilute it into nothing.
         """
-        assert self._session is not None and self._tokenizer is not None
+        assert self._session is not None
 
-        enc = self._tokenizer.encode(text)
-        ids: list[int] = enc.ids
-        limit = self._cfg.max_length
-
-        if len(ids) <= limit:
-            windows = [ids]
-        else:
-            stride = max(limit - self._cfg.chunk_overlap, 1)
-            windows = [ids[i : i + limit] for i in range(0, len(ids), stride)]
-            # Cap the work a single request can cause.
-            windows = [w for w in windows if w][:8]
-
+        # One run per window, deliberately not batched. Batching all windows into
+        # one run was measured ~20% *slower* (6 windows: 7.4s batched vs 6.2s
+        # looped) with intra_op_threads=1, the server default: a single thread has
+        # nothing to parallelise, and padding adds work.
         best = 0.0
-        for w in windows:
-            out = self._session.run(None, self._feed(w, [1] * len(w)))
-            probs = _softmax(np.asarray(out[0], dtype=np.float32))[0]
+        for window in self._windows(text):
+            out = self._session.run(None, self._feed([window]))
+            probs = _softmax(np.asarray(out[0], dtype=np.float32))
             idx = min(self._injection_index, probs.shape[-1] - 1)
-            best = max(best, float(probs[idx]))
+            best = max(best, float(np.max(probs[:, idx])))
         return best
+
+    def _windows(self, text: str) -> list[list[int]]:
+        """Token windows covering ``text``, each wrapped in the model's specials.
+
+        Windows overlap by ``chunk_overlap`` tokens so an injection straddling a
+        boundary appears whole in at least one. Beyond ``max_windows`` the
+        middle is dropped and the head and tail kept: injected instructions in
+        documents cluster at the start or the end, rarely the exact middle.
+        """
+        cap = self._cfg.max_windows
+        assert self._tokenizer is not None
+        if len(text) > _MAX_CHARS:
+            half = _MAX_CHARS // 2
+            text = text[:half] + "\n" + text[-half:]
+
+        ids: list[int] = self._tokenizer.encode(text, add_special_tokens=False).ids
+        body = self._cfg.max_length - len(self._prefix_ids) - len(self._suffix_ids)
+        stride = max(body - self._cfg.chunk_overlap, 1)
+
+        end = max(len(ids) - self._cfg.chunk_overlap, 1)
+        chunks = [ids[i : i + body] for i in range(0, end, stride)]
+        if len(chunks) > cap:
+            head = (cap + 1) // 2
+            chunks = chunks[:head] + chunks[len(chunks) - (cap - head) :]
+        return [self._prefix_ids + c + self._suffix_ids for c in chunks]
 
     async def score(self, text: str) -> float:
         """P(injection) in [0,1]. Loads the model on first use."""

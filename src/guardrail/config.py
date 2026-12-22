@@ -7,7 +7,7 @@ start. Mixing them would mean a policy edit could repoint the upstream URL.
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 __all__ = ["Settings"]
@@ -47,5 +47,13 @@ class Settings(BaseSettings):
     deployment: the alternative is the first real request paying a multi-second
     model load.
     """
+
+    canary_secret: SecretStr | None = None
+    """Key for deriving system-prompt canary tokens (``GUARDRAIL_CANARY_SECRET``).
+
+    Set it in any multi-worker deployment. Unset, each process generates its own,
+    so the same system prompt gets a different canary per worker and the
+    provider's prompt cache sees several prefixes instead of one. A SecretStr so
+    it never appears in a settings repr or a traceback."""
 
     log_level: str = "INFO"

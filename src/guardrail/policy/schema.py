@@ -11,7 +11,7 @@ load time, not silently disable a detector at 3am.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
@@ -43,7 +43,9 @@ ActionField = Annotated[Action, BeforeValidator(_parse_action)]
 __all__ = [
     "ClassifierTierConfig",
     "JudgeTierConfig",
+    "LeakConfig",
     "OnError",
+    "OutputConfig",
     "PIIConfig",
     "Policy",
     "RulesTierConfig",
@@ -132,6 +134,16 @@ class ClassifierTierConfig(TierConfig):
     """Model window. Longer inputs are chunked with overlap and max-pooled."""
 
     chunk_overlap: int = Field(default=64, ge=0)
+
+    max_windows: int = Field(default=2, ge=1, le=16)
+    """Model windows scored per input. Longer inputs keep their head and tail
+    windows and drop the middle, where injected instructions rarely sit.
+
+    The latency dial for long inputs: one 512-token window costs ~1.1s on one
+    CPU thread (measured, arm64), so the worst case is roughly
+    ``max_windows`` seconds. 1 scores only the start of the text, which misses
+    instructions appended to the end of a document."""
+
     cache_size: int = Field(default=1024, ge=0)
     """Per-process LRU on input hash. Repeated system prompts are common."""
 
@@ -168,6 +180,13 @@ class JudgeTierConfig(TierConfig):
     max_text_chars: int = Field(default=8000, ge=256)
     """Truncate before sending. Bounds worst-case spend on a single request."""
 
+    cache_size: int = Field(default=4096, ge=0)
+    """Per-process LRU of judge verdicts, keyed on a digest of the text plus
+    everything that could change the answer (model, effort, rubric, direction,
+    source). Proxied chat requests resend the whole history every turn, so
+    without this an ambiguous early message is re-billed on every later turn.
+    0 disables it."""
+
 
 class StreamConfig(BaseModel):
     """Output scanning for streamed responses.
@@ -185,7 +204,8 @@ class StreamConfig(BaseModel):
     time-to-first-token. 0 disables buffering (pass-through)."""
 
     scan_on_boundary: bool = True
-    """Also run the full cascade at paragraph boundaries, not just Tier 1."""
+    """Also run the full output path (Tier 1, leak detection, secrets) over the
+    whole response so far at paragraph boundaries, not just Tier 1 on the tail."""
 
 
 class PIIConfig(BaseModel):
@@ -230,6 +250,54 @@ class PIIConfig(BaseModel):
     A bare 16-digit regex flags order numbers and tracking IDs as credit cards.
     Validation is the difference between a usable detector and one users switch off.
     """
+
+
+class LeakConfig(BaseModel):
+    """Exact system-prompt leak detection on the response path.
+
+    Pattern rules catch the *shape* of a disclosure ("my instructions are...").
+    These catch the disclosure itself, by recognising the system prompt's own
+    content in the output.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    canary: bool = True
+    """Append a short, stable canary token to the system prompt and block any
+    response that contains it. Deterministic and free of false positives: the
+    token appears nowhere else. Stable per system prompt (HMAC of its digest), so
+    the caller's provider-side prompt caching keeps working."""
+
+    shingles: Literal["off", "flag", "block"] = "flag"
+    """What verbatim system-prompt overlap in a response does.
+
+    ``flag`` by default, not ``block``: applications that put documents or FAQ
+    text in the system prompt want the model to quote it, and blocking every such
+    answer would break them. Use ``block`` when the system prompt is pure
+    instructions that a response should never repeat."""
+
+    shingle_size: int = Field(default=8, ge=3, le=32)
+    """Words per shingle when matching system-prompt text in the output."""
+
+    shingle_min_hits: int = Field(default=3, ge=1)
+    """Distinct system-prompt shingles that must appear in one response to count
+    as a leak. One shared 8-word phrase can be coincidence; three is a dump."""
+
+
+class OutputConfig(BaseModel):
+    """Which tiers scan model *responses*.
+
+    Off by default for the classifier and judge: both are built for the input
+    question ("is this an attempt to manipulate the assistant?"), which is not
+    the output question ("did the assistant disclose something it should not
+    have?"). Running them on responses spends latency and judge calls on a
+    question they were not trained or prompted for.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    use_classifier: bool = False
+    use_judge: bool = False
 
 
 class Thresholds(BaseModel):
@@ -277,6 +345,33 @@ class Policy(BaseModel):
     judge: JudgeTierConfig = Field(default_factory=JudgeTierConfig)
     pii: PIIConfig = Field(default_factory=PIIConfig)
     stream: StreamConfig = Field(default_factory=StreamConfig)
+    leak: LeakConfig = Field(default_factory=LeakConfig)
+    output: OutputConfig = Field(default_factory=OutputConfig)
+
+    escalate_on_weak_signal: bool = True
+    """Send text to the judge when Tier 2 scores it low but Tier 1 found
+    injection-family evidence it was not confident enough to act on.
+
+    Added from a measured gap: on jackhhao/jailbreak-classification, 81 of 104
+    missed attacks scored under ``classifier_low`` and were allowed without the
+    judge ever seeing them. The Tier-2 model recognises instruction overrides,
+    not persona jailbreaks; low-confidence persona rules in Tier 1 now flag
+    those, and this setting routes them to the judge. Weak signals never block
+    or corroborate on their own. Cost: a higher escalation rate.
+    """
+
+    weak_signal_min_confidence: Probability = 0.40
+    """Lowest Tier-1 finding confidence that counts as a weak signal."""
+
+    history_scan: Literal["full", "light"] = "full"
+    """How much scrutiny earlier conversation turns get on each request.
+
+    ``full``: every untrusted message, every request, all tiers (the judge
+    verdict cache absorbs repeats within one process).
+    ``light``: messages before the latest assistant turn get Tier 1, Tier 2 and
+    PII but never escalate to the judge. Cheaper for long chats -- but a client
+    can forge history, and forged turns then see only the cheap tiers.
+    """
 
     scan_output: bool = True
     """Run detection on model responses too.

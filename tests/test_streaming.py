@@ -133,3 +133,45 @@ class TestBounds:
         for _ in range(10):
             await sc.feed("word ")
         assert sc.scans <= 12, "scans should track chunks, not accumulate quadratically"
+
+
+class TestCanaryAndDeepScan:
+    CANARY = "gr-0123456789ab"
+
+    def _scanner(self, **kw) -> StreamScanner:
+        pol = Policy(stream=StreamConfig(window_chars=32))
+        ctx = DetectionContext(Direction.OUTPUT, "t", pol, metadata={"canary": self.CANARY})
+        return StreamScanner(ctx=ctx, policy=pol, **kw)
+
+    async def test_canary_split_across_chunks_releases_nothing_of_it(self) -> None:
+        sc = self._scanner()
+        released, terminated = await drain(
+            sc, ["Of course. The code is gr-0123", "456789ab and that is all."]
+        )
+        assert terminated
+        assert "0123" not in released
+
+    async def test_boundary_and_flush_use_the_deep_scan(self) -> None:
+        from guardrail.detect.base import Action, Verdict
+
+        calls: list[str] = []
+
+        async def deep(text: str) -> Verdict:
+            calls.append(text)
+            return Verdict(action=Action.ALLOW, tiers_run=())
+
+        sc = self._scanner(full_scan=deep)
+        await drain(sc, ["First paragraph ends here.\n\n", "Second part"])
+        assert len(calls) == 2, "one boundary scan, one flush scan"
+        assert calls[-1] == "First paragraph ends here.\n\nSecond part"
+
+    async def test_deep_scan_block_terminates(self) -> None:
+        from guardrail.detect.base import Action, Verdict
+
+        async def deep(text: str) -> Verdict:
+            return Verdict(action=Action.BLOCK, tiers_run=())
+
+        sc = self._scanner(full_scan=deep)
+        released, terminated = await drain(sc, ["A sentence that ends. ", "more"])
+        assert terminated
+        assert released == ""

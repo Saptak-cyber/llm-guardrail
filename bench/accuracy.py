@@ -6,8 +6,9 @@ Run:
     uv run python -m bench.accuracy --corpus primary      # needs .[bench]
     uv run python -m bench.accuracy --out bench/results/accuracy.md
 
-Emits Markdown suitable for pasting between the ``BENCH:ACCURACY`` markers in the
-README.
+Emits a Markdown table. The README's real-corpus table takes its Tier 1 and Tier 2
+rows from ``--corpus primary``; its judge rows come from ``bench.judge_replay``,
+because this harness can only run the judge live (it needs ``ANTHROPIC_API_KEY``).
 
 Each tier is measured *in isolation* as well as in the cascade, because the
 interesting claim is not "the system works" but "each stage contributes something

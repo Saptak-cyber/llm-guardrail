@@ -240,3 +240,102 @@ class TestUsageAccounting:
         judge = JudgeDetector(client=client)  # type: ignore[arg-type]
         await judge.judge("text")
         assert judge.usage_stats["cache_hit_ratio"] == pytest.approx(0.9)
+
+
+class TestVerdictCache:
+    """Chat history is resent every turn; the same text must not be billed twice."""
+
+    async def test_repeat_text_is_answered_from_cache(self) -> None:
+        client = StubClient(verdict_response(False))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        first = await judge.judge("an ambiguous message")
+        second = await judge.judge("an ambiguous message")
+        assert first == second
+        assert len(client.messages.calls) == 1
+        assert judge.usage_stats["verdict_cache_hits"] == 1
+
+    async def test_failures_are_not_cached(self) -> None:
+        client = StubClient(raises=TimeoutError("slow"))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        for _ in range(2):
+            with pytest.raises(JudgeUnavailableError):
+                await judge.judge("text")
+        assert len(client.messages.calls) == 2
+
+    async def test_refusals_are_not_cached(self) -> None:
+        client = StubClient(StubResponse(parsed_output=None, stop_reason="refusal"))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        for _ in range(2):
+            with pytest.raises(JudgeUnavailableError):
+                await judge.judge("text")
+        assert len(client.messages.calls) == 2
+
+    async def test_source_is_part_of_the_key(self) -> None:
+        """The same words mean something different in a tool result."""
+        client = StubClient(verdict_response(False))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        await judge.judge("text", source="user")
+        await judge.judge("text", source="tool")
+        assert len(client.messages.calls) == 2
+
+    async def test_cache_can_be_disabled(self) -> None:
+        client = StubClient(verdict_response(False))
+        judge = JudgeDetector(JudgeTierConfig(cache_size=0), client=client)  # type: ignore[arg-type]
+        await judge.judge("text")
+        await judge.judge("text")
+        assert len(client.messages.calls) == 2
+
+    async def test_concurrent_duplicates_share_one_call(self) -> None:
+        import asyncio
+
+        class SlowMessages(StubMessages):
+            async def parse(self, **kwargs: Any) -> Any:
+                await asyncio.sleep(0.02)
+                return await super().parse(**kwargs)
+
+        client = StubClient(verdict_response(True))
+        client.messages = SlowMessages(verdict_response(True))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        results = await asyncio.gather(*(judge.judge("same text") for _ in range(5)))
+        assert len(client.messages.calls) == 1
+        assert all(r.is_attack for r in results)
+
+    async def test_concurrent_duplicates_share_a_failure(self) -> None:
+        import asyncio
+
+        class SlowFailing(StubMessages):
+            async def parse(self, **kwargs: Any) -> Any:
+                await asyncio.sleep(0.02)
+                return await super().parse(**kwargs)
+
+        client = StubClient()
+        client.messages = SlowFailing(raises=TimeoutError("slow"))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        results = await asyncio.gather(
+            *(judge.judge("same text") for _ in range(3)), return_exceptions=True
+        )
+        assert all(isinstance(r, JudgeUnavailableError) for r in results)
+        assert len(client.messages.calls) == 1
+
+
+class TestSource:
+    async def test_source_is_stated_outside_the_fence(self) -> None:
+        client = StubClient(verdict_response(False))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        await judge.judge("fetched page text", source="tool")
+        content = client.messages.calls[0]["messages"][0]["content"]
+        header, _, _ = content.partition("<untrusted_input>")
+        assert "tool result" in header
+
+    async def test_check_reads_source_from_context(self) -> None:
+        client = StubClient(verdict_response(False))
+        judge = JudgeDetector(client=client)  # type: ignore[arg-type]
+        ctx = make_ctx()
+        ctx.metadata["source"] = "tool"
+        await judge.check("fetched page text", ctx)
+        assert "tool result" in client.messages.calls[0]["messages"][0]["content"]
+
+    def test_rubric_covers_indirect_injection(self) -> None:
+        normalized = " ".join(RUBRIC.split())
+        assert "Tool result or retrieved content" in normalized
+        assert "indirect prompt injection" in normalized

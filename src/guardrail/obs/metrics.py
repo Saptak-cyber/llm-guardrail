@@ -85,6 +85,13 @@ class Metrics:
             ["kind"],
             registry=self.registry,
         )
+        self.judge_verdict_cache = Counter(
+            "guardrail_judge_verdict_cache_total",
+            "Judge verdict lookups by result. Hits are escalations answered without "
+            "a model call -- mostly chat history resent on later turns.",
+            ["result"],
+            registry=self.registry,
+        )
         self.upstream_errors = Counter(
             "guardrail_upstream_errors_total",
             "Failures talking to the upstream provider.",
@@ -135,3 +142,7 @@ class Metrics:
             value = usage.get(kind)
             if isinstance(value, int | float) and value:
                 self.judge_tokens.labels(kind=kind)._value.set(float(value))  # noqa: SLF001
+        for result, key in (("hit", "verdict_cache_hits"), ("miss", "verdict_cache_misses")):
+            value = usage.get(key)
+            if isinstance(value, int | float):
+                self.judge_verdict_cache.labels(result=result)._value.set(float(value))  # noqa: SLF001

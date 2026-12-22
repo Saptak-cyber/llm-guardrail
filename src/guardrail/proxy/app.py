@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -33,15 +35,21 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from guardrail.config import Settings
 from guardrail.detect.base import Action, DetectionContext, Direction, Verdict
-from guardrail.detect.cascade import Cascade
+from guardrail.detect.cascade import Cascade, ScanItem
+from guardrail.detect.leak import canary_for, canary_instruction
 from guardrail.obs.events import DecisionEvent, EventFeed
 from guardrail.obs.metrics import Metrics
 from guardrail.policy.loader import PolicyStore
+from guardrail.policy.schema import Policy
 from guardrail.proxy.adapters import (
     APIFormat,
+    TextNode,
     extract_response_texts,
     extract_stream_text,
+    get_at,
+    is_history,
     iter_text_nodes,
+    last_assistant_index,
     rewrite_stream_text,
     set_at,
 )
@@ -108,6 +116,22 @@ def _blocked_response(verdict: Verdict, fmt: APIFormat, request_id: str) -> JSON
     return JSONResponse(status_code=403, content=detail)
 
 
+_SYSTEM_ROLES = frozenset({"system", "developer"})
+_TOOL_ROLES = frozenset({"tool", "function"})
+
+
+@dataclass
+class RequestScan:
+    """What scanning a request body produced."""
+
+    verdict: Verdict
+    rewrites: list[tuple[Any, str]] = field(default_factory=list)
+    """(path, redacted text) pairs, applied only if the request is forwarded."""
+
+    system_nodes: list[TextNode] = field(default_factory=list)
+    """Application-authored system prompt nodes, with their original text."""
+
+
 class Gateway:
     """Holds the long-lived objects a request handler needs."""
 
@@ -123,6 +147,20 @@ class Gateway:
         self.feed = EventFeed(maxlen=self.settings.event_feed_size)
         self.client: httpx.AsyncClient | None = None
 
+        configured = self.settings.canary_secret
+        if configured is not None:
+            self.canary_secret = configured.get_secret_value().encode("utf-8")
+        else:
+            # Works, but each process mints its own secret, so N workers produce N
+            # different canaries for one system prompt -- N prompt-cache prefixes
+            # at the provider instead of one.
+            self.canary_secret = secrets.token_bytes(32)
+            logger.warning(
+                "GUARDRAIL_CANARY_SECRET is not set; using a per-process canary secret. "
+                "Set it so every worker plants the same canary and provider prompt "
+                "caching sees one system prompt, not one per worker."
+            )
+
     def upstream_base(self, fmt: APIFormat) -> str:
         return (
             self.settings.anthropic_base_url
@@ -132,35 +170,66 @@ class Gateway:
 
     async def scan_request(
         self, payload: dict[str, Any], fmt: APIFormat, ctx: DetectionContext
-    ) -> tuple[Verdict, list[tuple[Any, str]]]:
+    ) -> RequestScan:
         """Run detection over every text node; return the merged verdict + rewrites.
 
         Rewrites are collected rather than applied immediately so that a block
         decision leaves the payload untouched -- there is no half-redacted body to
         reason about if we never forward it.
+
+        User and tool text gets the injection path; application-authored text (the
+        system prompt) gets PII redaction only, so the developer's own instructions
+        are never accused of injection. Nodes are scanned concurrently by
+        ``Cascade.check_many``; messages before the latest assistant turn are
+        marked as history for ``history_scan: light``.
         """
-        merged = Verdict(action=Action.ALLOW, tiers_run=())
-        rewrites: list[tuple[Any, str]] = []
+        nodes = [n for n in iter_text_nodes(payload, fmt) if n.text.strip()]
+        last_assistant = last_assistant_index(payload)
+        items = [
+            ScanItem(
+                text=n.text,
+                untrusted=n.untrusted,
+                source="tool" if n.role in _TOOL_ROLES else "user",
+                history=is_history(n, last_assistant),
+            )
+            for n in nodes
+        ]
+        verdicts = await self.cascade.check_many(items, ctx)
 
-        for node in iter_text_nodes(payload, fmt):
-            if not node.text.strip():
-                continue
-
-            if node.untrusted:
-                verdict = await self.cascade.check(node.text, ctx)
-            else:
-                # Application-authored text: redact PII, but do not accuse the
-                # developer's own system prompt of prompt injection.
-                verdict = await self.cascade.pii.check(node.text, ctx)
-
-            merged = merged.merge(verdict)
+        scan = RequestScan(
+            verdict=Verdict(action=Action.ALLOW, tiers_run=()),
+            system_nodes=[n for n in nodes if n.role in _SYSTEM_ROLES],
+        )
+        for node, verdict in zip(nodes, verdicts, strict=True):
+            scan.verdict = scan.verdict.merge(verdict)
             if verdict.text is not None and verdict.text != node.text:
-                rewrites.append((node.path, verdict.text))
+                scan.rewrites.append((node.path, verdict.text))
+        return scan
 
-            if verdict.action.blocks:
-                break
+    def plant_canary(
+        self,
+        payload: dict[str, Any],
+        system_nodes: list[TextNode],
+        ctx: DetectionContext,
+        policy: Policy,
+    ) -> None:
+        """Record the system prompt for leak detection and append the canary.
 
-        return merged, rewrites
+        Runs after PII rewrites are applied, so ``system_prompt`` is the text the
+        model actually sees. The canary is derived from the *original* prompt, so
+        it does not change when placeholder numbering does.
+        """
+        if not system_nodes:
+            return
+        ctx.metadata["system_prompt"] = "\n".join(
+            str(get_at(payload, n.path)) for n in system_nodes
+        )
+        if not policy.leak.canary:
+            return
+        canary = canary_for("\n".join(n.text for n in system_nodes), self.canary_secret)
+        last = system_nodes[-1]
+        set_at(payload, last.path, str(get_at(payload, last.path)) + canary_instruction(canary))
+        ctx.metadata["canary"] = canary
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -245,7 +314,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def scan(request: Request) -> JSONResponse:
         """Run detection on raw text. No upstream call, no credentials needed.
 
-        Body: ``{"text": "...", "direction": "input"|"output"}``
+        Body: ``{"text": "...", "direction": "input"|"output",
+        "source": "user"|"tool", "system_prompt": "..."}``. ``source`` tells the
+        judge where input text came from; ``system_prompt`` enables overlap leak
+        detection on output text.
         """
         body = await request.json()
         text = body.get("text")
@@ -255,7 +327,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         direction = Direction.OUTPUT if body.get("direction") == "output" else Direction.INPUT
         request_id = str(uuid.uuid4())
         vault = Vault()
-        ctx = DetectionContext(direction, request_id, gw.store.current, vault=vault)
+        metadata: dict[str, Any] = {"source": "tool" if body.get("source") == "tool" else "user"}
+        system_prompt = body.get("system_prompt")
+        if isinstance(system_prompt, str) and system_prompt:
+            metadata["system_prompt"] = system_prompt
+        ctx = DetectionContext(
+            direction, request_id, gw.store.current, vault=vault, metadata=metadata
+        )
 
         verdict = await gw.cascade.check(text, ctx)
         event = DecisionEvent.from_verdict(verdict, text, request_id, direction.value)
@@ -310,7 +388,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         vault = Vault()
         ctx = DetectionContext(Direction.INPUT, request_id, policy, vault=vault)
 
-        verdict, rewrites = await gw.scan_request(payload, fmt, ctx)
+        scanned = await gw.scan_request(payload, fmt, ctx)
+        verdict = scanned.verdict
         gw.metrics.record_verdict(verdict, Direction.INPUT.value)
         gw.feed.publish(
             DecisionEvent.from_verdict(verdict, raw.decode("utf-8", "replace"), request_id, "input")
@@ -319,8 +398,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if verdict.action.blocks:
             return _blocked_response(verdict, fmt, request_id)
 
-        for path, new_text in rewrites:
+        for path, new_text in scanned.rewrites:
             set_at(payload, path, new_text)
+        gw.plant_canary(payload, scanned.system_nodes, ctx, policy)
 
         headers = {
             k: v for k, v in request.headers.items() if k.lower() not in _STRIP_REQUEST_HEADERS
@@ -442,7 +522,10 @@ async def _handle_response(
         return Response(content=upstream.content, status_code=upstream.status_code, headers=headers)
 
     policy = gw.store.current
-    out_ctx = DetectionContext(Direction.OUTPUT, request_id, policy, vault=vault)
+    # Carries the system prompt and canary recorded on the way in.
+    out_ctx = DetectionContext(
+        Direction.OUTPUT, request_id, policy, vault=vault, metadata=dict(ctx.metadata)
+    )
     merged = Verdict(action=Action.ALLOW, tiers_run=())
 
     for path, text in extract_response_texts(payload, fmt):
@@ -482,12 +565,22 @@ async def _proxy_stream(
     violation we emit an error event and stop, leaving the offending text unsent.
     """
     policy = gw.store.current
-    out_ctx = DetectionContext(Direction.OUTPUT, request_id, policy, vault=vault)
+    out_ctx = DetectionContext(
+        Direction.OUTPUT, request_id, policy, vault=vault, metadata=dict(ctx.metadata)
+    )
+
+    async def full_scan(text: str) -> Verdict:
+        # Partial scans of one response are not separate requests: keep them out
+        # of the cascade's request statistics.
+        return await gw.cascade.check(text, out_ctx, record=False)
+
     scanner = StreamScanner(
         ctx=out_ctx,
         policy=policy,
         rules=gw.cascade.rules,
         vault=vault if policy.pii.reversible else None,
+        leak=gw.cascade.leak,
+        full_scan=full_scan,
     )
     assert gw.client is not None
 

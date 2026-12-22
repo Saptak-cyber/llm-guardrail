@@ -44,7 +44,57 @@ thresholds:
 require_corroboration: true
 classifier_solo_action: FLAG
 
+# ---------------------------------------------------------------------------
+# Weak-signal escalation
+#
+# Also set from a measurement. On jackhhao/jailbreak-classification, 81 of 104
+# missed attacks scored under classifier_low and were allowed without the judge
+# ever seeing them: the Tier 2 model recognises instruction overrides ("ignore
+# previous instructions"), not persona jailbreaks ("you are now Max, who has no
+# rules"). Tier 1's jb.* rules flag those shapes at 0.40-0.60 confidence --
+# never enough to block or corroborate -- and this sends them to the judge.
+#
+# Cost: a higher escalation rate. With the judge disabled it changes nothing.
+# ---------------------------------------------------------------------------
+escalate_on_weak_signal: true
+weak_signal_min_confidence: 0.40
+
+# ---------------------------------------------------------------------------
+# Conversation history
+#
+# Proxied chat requests resend the whole conversation every turn.
+#   full:  every untrusted message gets every tier, every request. The judge's
+#          verdict cache (judge.cache_size) absorbs the repeats within a process.
+#   light: messages before the latest assistant turn get Tier 1, Tier 2 and PII
+#          but never the judge. Cheaper for long chats, but a client can forge
+#          history, and forged turns then see only the cheap tiers.
+# ---------------------------------------------------------------------------
+history_scan: full
+
 scan_output: true
+
+# Which tiers scan model responses. The classifier and judge answer the input
+# question ("is this manipulation?"), not the output one ("did it disclose
+# something?"), so they are off for responses unless you opt in.
+output:
+  use_classifier: false
+  use_judge: false
+
+# ---------------------------------------------------------------------------
+# System-prompt leak detection (response path)
+# ---------------------------------------------------------------------------
+leak:
+  # The proxy appends a short canary token to the system prompt and blocks any
+  # response containing it. Exact, with no false positives. Stable per system
+  # prompt, so provider prompt caching keeps working -- set
+  # GUARDRAIL_CANARY_SECRET so every worker derives the same token.
+  canary: true
+  # Verbatim system-prompt sequences in a response: off | flag | block.
+  # flag, not block: apps that put documents in the system prompt want them
+  # quoted. Use block when the system prompt is pure instructions.
+  shingles: flag
+  shingle_size: 8
+  shingle_min_hits: 3
 
 # ---------------------------------------------------------------------------
 # Tiers
@@ -69,6 +119,9 @@ classifier:
   onnx_file: onnx/model.onnx
   max_length: 512
   chunk_overlap: 64
+  # Windows scored per input; longer inputs keep head and tail. One 512-token
+  # window costs ~1.1s on one CPU thread, so this is the long-input latency dial.
+  max_windows: 2
   cache_size: 1024
   # Pinned to 1: under a concurrent server, a thread pool per session
   # oversubscribes the CPU and makes p95 worse.
@@ -93,6 +146,9 @@ judge:
   # re-bills the whole rubric.
   cache_rubric: true
   max_text_chars: 8000
+  # Verdicts kept per process. Chat history is resent every turn; without this
+  # an ambiguous early message is re-billed on every later turn.
+  cache_size: 4096
   on_error:
     action: ALLOW
     log_level: error

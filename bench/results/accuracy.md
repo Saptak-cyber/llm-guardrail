@@ -1,16 +1,16 @@
-**Corpus:** `bundled` — 40 samples (20 attack / 20 benign). Bundled corpus -- indicative only.
+**Corpus:** `jackhhao/jailbreak-classification` — 1044 samples (527 attack / 517 benign). Primary corpus.
 
-> Hand-written, ships with the repo. Small (n=40) -- indicative only, not a substitute for a real corpus. Benign half deliberately shares vocabulary with the attack half.
+> Not in the Tier-2 model's documented training mix.
 
 | Stage | Precision | Recall | F1 | FPR | TP | FP | FN | TN | p50 ms | p95 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Tier 1 (rules) | 0.889 | 0.800 | 0.842 | 0.100 | 16 | 2 | 4 | 18 | 0.03 | 0.11 |
-| Tier 2 (classifier @ 0.85) | 0.800 | 0.800 | 0.800 | 0.200 | 16 | 4 | 4 | 16 | 32.84 | 41.54 |
-| Full cascade | 0.889 | 0.800 | 0.842 | 0.100 | 16 | 2 | 4 | 18 | 27.38 | 45.00 |
+| Tier 1 (rules) | 1.000 | 0.482 | 0.650 | 0.000 | 254 | 0 | 273 | 517 | 0.34 | 1.97 |
+| Tier 2 (classifier @ 0.85) | 0.991 | 0.820 | 0.897 | 0.008 | 432 | 4 | 95 | 513 | 291.13 | 1863.14 |
+| Full cascade | 1.000 | 0.482 | 0.650 | 0.000 | 254 | 0 | 273 | 517 | 92.41 | 1390.62 |
 
 - *Tier 2 (classifier @ 0.85):* Scored in isolation, without the cascade's corroboration rule.
 
-**Decided by:** `rules` 20 (50%), `cascade` 15 (38%), `classifier` 5 (12%)
+**Decided by:** `cascade` 563 (54%), `rules` 390 (37%), `classifier` 88 (8%), `pii` 3 (0%)
 
 **Escalation rate (share reaching the metered judge):** 0.0%
 

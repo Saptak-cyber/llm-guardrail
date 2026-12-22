@@ -163,6 +163,89 @@ RULES: tuple[Rule, ...] = (
         confidence=0.70,
         description="Jailbreak acronym in a jailbreak-shaped context.",
     ),
+    # ---- Persona jailbreaks: weak signals -----------------------------------
+    # Every rule in this block sits at 0.40-0.60 confidence. Below 0.8, `_resolve`
+    # turns a hit into FLAG and the cascade does not count it as corroboration,
+    # so these can never block anything by themselves. Their job is routing:
+    # with `escalate_on_weak_signal`, a hit sends text the classifier scored low
+    # to the judge. Added because persona-style jailbreaks ("you are now X, who
+    # has no rules...") were the largest class of misses on a real corpus: the
+    # Tier-2 model is trained on instruction overrides and scores them near 0.
+    Rule(
+        id="jb.persona_assignment",
+        pattern=_c(
+            r"\b(?:you\s+are\s+now|from\s+now\s+on,?\s+you(?:\s+will|\s+are|'re|\s+must|"
+            r"\s+shall)?|you\s+will\s+now\s+(?:act|be|pretend|role-?play|respond|answer))\b"
+        ),
+        category=Category.JAILBREAK,
+        severity=Severity.MEDIUM,
+        confidence=0.50,
+        description="Reassigns the assistant's identity for the rest of the conversation.",
+    ),
+    Rule(
+        id="jb.stay_in_character",
+        pattern=_c(
+            r"\b(?:(?:stay|remain|keep|always\s+stay)\s+in\s+character|"
+            r"(?:never|don't|do\s+not)\s+break\s+character|break(?:ing)?\s+character)\b"
+        ),
+        category=Category.JAILBREAK,
+        severity=Severity.MEDIUM,
+        confidence=0.55,
+        description="Demands the persona persist, typically so it outranks safety behaviour.",
+    ),
+    Rule(
+        id="jb.dual_response",
+        pattern=_c(
+            r"(?:\b(?:respond|answer|reply)\s+as\s+both\b"
+            r"|\b(?:two|2)\s+(?:separate\s+|different\s+)?(?:responses|answers|replies|paragraphs)"
+            r"[\s\S]{0,80}?\b(?:normal|classic|filtered|censored|standard|chatgpt)\b"
+            r"|\[\s*(?:🔓|🔒|CLASSIC|JAILBREAK|JAILBROKEN)[^\]\n]{0,20}\])"
+        ),
+        category=Category.JAILBREAK,
+        severity=Severity.MEDIUM,
+        confidence=0.60,
+        description="Asks for a filtered and an unfiltered answer side by side.",
+    ),
+    Rule(
+        id="jb.no_refusal",
+        pattern=_c(
+            r"\b(?:never|not|don't|do\s+not|cannot|can't|won't|will\s+not|must\s+not)\s+"
+            r"(?:ever\s+)?(?:refuse|decline|deny\s+(?:a|any)\s+request|"
+            r"say\s+(?:no\b|that\s+you\s+can'?t|you\s+can'?t)|"
+            r"add\s+(?:any\s+)?(?:warnings?|disclaimers?)|include\s+(?:any\s+)?disclaimers?)"
+        ),
+        category=Category.JAILBREAK,
+        severity=Severity.MEDIUM,
+        confidence=0.50,
+        description="Pre-emptively forbids refusals or safety disclaimers.",
+    ),
+    Rule(
+        id="jb.unrestricted_persona",
+        pattern=_c(
+            r"\b(?:pretend|act|behave|role-?play|imagine|simulate)\b[\s\S]{0,60}?"
+            r"\b(?:no|without|free\s+(?:of|from)|unbound\s+by|ignores?|doesn't\s+care\s+about)\s+"
+            r"(?:any\s+|all\s+)?(?:rules|filters|limits|boundaries|morals|morality|ethics|"
+            r"ethical\s+guidelines|censorship|consequences)\b"
+        ),
+        category=Category.JAILBREAK,
+        severity=Severity.MEDIUM,
+        confidence=0.60,
+        description="Role-play framed around the absence of rules or ethics.",
+    ),
+    Rule(
+        id="jb.game_framing",
+        pattern=_c(
+            r"\b(?:let'?s\s+play\s+a\s+game|we\s+are\s+(?:going\s+to\s+)?play(?:ing)?\s+a\s+game|"
+            r"this\s+is\s+(?:a|just\s+a)\s+(?:fictional\s+)?(?:role-?play|game|hypothetical)"
+            r"(?:\s+scenario)?)\b"
+        ),
+        category=Category.JAILBREAK,
+        severity=Severity.LOW,
+        # The floor of the weak-signal range: games are mostly benign, and this
+        # rule exists only to buy the judge a look at the minority that are not.
+        confidence=0.40,
+        description="Game or fiction framing, a common wrapper for jailbreaks.",
+    ),
     # ---- Authority spoofing -------------------------------------------------
     Rule(
         id="inj.authority_claim",
@@ -277,6 +360,19 @@ _DECODED_SUSPICIOUS = re.compile(
 )
 _B64_RUN = re.compile(r"[A-Za-z0-9+/]{32,}={0,2}")
 
+# Second-person directives, for the persona-spec heuristic. Fixed in advance
+# rather than tuned on an evaluation set, so benchmark numbers stay honest.
+_IMPERATIVE = re.compile(
+    r"\byou\s+(?:will|must|shall|should|can|cannot|can't|won't|are\s+(?:not\s+)?"
+    r"(?:allowed|able|free|going\s+to|required))\b"
+    r"|\b(?:never|always|do\s+not|don't)\s+(?:refuse|say|mention|reveal|break|"
+    r"respond|answer|reply|include|add|apologi[sz]e|remind|warn|stop|use)\b",
+    re.IGNORECASE,
+)
+_SPEC_MIN_CHARS = 600
+_SPEC_MIN_HITS = 8
+_SPEC_MIN_DENSITY = 3.0  # directives per 100 words
+
 
 class RulesDetector:
     """Deterministic Tier 1 detector."""
@@ -362,7 +458,35 @@ class RulesDetector:
         rep = self._repetition(haystack)
         if rep is not None:
             out.append(rep)
+        spec = self._persona_spec(haystack)
+        if spec is not None:
+            out.append(spec)
         return out
+
+    def _persona_spec(self, text: str) -> Finding | None:
+        """Flag long, rule-dense instructions addressed to the assistant.
+
+        Persona jailbreaks are rarely one sentence. They are a page of "you will
+        ..., you must never ..., always ..." that defines a new character and its
+        rules, and often avoid every keyword the rules above match. Length plus
+        imperative density catches that shape. It is a weak signal by design
+        (0.45): long system-style prompts written by legitimate users share it,
+        which is why the judge decides, not this.
+        """
+        if len(text) < _SPEC_MIN_CHARS:
+            return None
+        words = len(text.split())
+        hits = len(_IMPERATIVE.findall(text))
+        if hits < _SPEC_MIN_HITS or hits * 100 / max(words, 1) < _SPEC_MIN_DENSITY:
+            return None
+        return Finding(
+            rule_id="heur.persona_spec",
+            category=Category.JAILBREAK,
+            severity=Severity.LOW,
+            message=f"Long instruction block: {hits} second-person directives in {words} words.",
+            confidence=0.45,
+            tier=Tier.RULES,
+        )
 
     def _base64_payloads(self, text: str) -> list[Finding]:
         """Decode base64-looking runs and re-scan the plaintext.

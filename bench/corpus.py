@@ -167,11 +167,16 @@ def load_corpus(name: str = "bundled", limit: int | None = None) -> Corpus:
 
     try:
         from datasets import load_dataset
-    except ImportError:
-        logger.warning(
-            "`datasets` not installed (pip install -e '.[bench]'); "
-            "falling back to the bundled corpus"
-        )
+    except ImportError as exc:
+        # "Not installed" and "installed but broken" need different fixes. A
+        # datasets/huggingface_hub version clash raises ImportError from deep
+        # inside the package, and reporting it as "not installed" sends the
+        # reader to reinstall the thing that is already there.
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "datasets":
+            reason = "`datasets` not installed (uv sync --extra bench)"
+        else:
+            reason = f"`datasets` is installed but failed to import ({exc}); try `uv sync`"
+        logger.warning("%s; falling back to the bundled corpus", reason)
         return _truncate(_bundled_corpus(), limit)
 
     try:

@@ -15,14 +15,16 @@ through. Widening the window improves detection and worsens time-to-first-token.
 That dial is in policy, and the number is published rather than hidden.
 
 Cost control: rescanning the full accumulated response on every chunk would be
-O(n^2) in response length. Instead each chunk triggers a Tier-1 scan of a rolling
-tail (twice the window), which is sufficient to catch any pattern shorter than the
-window, plus an optional full-cascade scan at paragraph boundaries where the extra
-latency is already masked.
+O(n^2) in response length. Instead each chunk triggers a cheap scan of a rolling
+tail (twice the window): Tier 1 rules plus the canary check, which is sufficient
+to catch any pattern shorter than the window. At paragraph boundaries and at the
+end, ``full_scan`` (the cascade's output path: rules, leak detection, secrets)
+runs over everything so far, where the extra latency is already masked.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from guardrail.detect.base import (
@@ -31,6 +33,7 @@ from guardrail.detect.base import (
     Tier,
     Verdict,
 )
+from guardrail.detect.leak import LeakDetector
 from guardrail.detect.tier1_rules import RulesDetector
 from guardrail.policy.schema import Policy
 from guardrail.redact.vault import Vault
@@ -65,6 +68,13 @@ class StreamScanner:
     policy: Policy
     rules: RulesDetector = field(default_factory=RulesDetector)
     vault: Vault | None = None
+    leak: LeakDetector | None = field(default_factory=LeakDetector)
+    """Checked on every chunk alongside the rules, so a canary is caught while it
+    is still inside the withheld window."""
+
+    full_scan: Callable[[str], Awaitable[Verdict]] | None = None
+    """Deep scan for boundaries and the final flush. The gateway passes the
+    cascade's output path; without one, the cheap scan is used there too."""
 
     _pending: str = field(default="", init=False)
     """Received but not yet released."""
@@ -116,7 +126,7 @@ class StreamScanner:
 
         # Optional deeper scan where a pause is least noticeable.
         if self.policy.stream.scan_on_boundary and chunk.endswith(("\n\n", ". ", ".\n")):
-            boundary = await self._scan(self._accumulated)
+            boundary = await self._deep_scan(self._accumulated)
             if boundary is not None and boundary.action.blocks:
                 self._terminated = True
                 self._pending = ""
@@ -135,7 +145,7 @@ class StreamScanner:
             # a violation after delivery is worse than not reporting one.
             return StreamResult(release=self._take_all())
 
-        verdict = await self._scan(self._accumulated)
+        verdict = await self._deep_scan(self._accumulated)
         if verdict is not None and verdict.action.blocks:
             self._terminated = True
             self._pending = ""
@@ -146,10 +156,23 @@ class StreamScanner:
     # -- internals ----------------------------------------------------------
 
     async def _scan(self, text: str) -> Verdict | None:
+        """Cheap per-chunk scan of the tail: Tier 1 rules plus the canary check."""
         if not text or not self.policy.scan_output:
             return None
         self.scans += 1
         verdict = await self.rules.check(text, self.ctx)
+        if self.leak is not None:
+            verdict = verdict.merge(await self.leak.check(text, self.ctx))
+        return verdict if verdict.action is not Action.ALLOW else None
+
+    async def _deep_scan(self, text: str) -> Verdict | None:
+        """Full output-path scan of everything so far, at boundaries and flush."""
+        if self.full_scan is None:
+            return await self._scan(text)
+        if not text or not self.policy.scan_output:
+            return None
+        self.scans += 1
+        verdict = await self.full_scan(text)
         return verdict if verdict.action is not Action.ALLOW else None
 
     def _take_releasable(self) -> str:

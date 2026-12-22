@@ -26,3 +26,5 @@ policies/local*.yaml
 # Benchmark output is regenerated; the committed copies under bench/results/
 # are the ones referenced by the README.
 bench/results/*.tmp.md
+# Escalated sample text awaiting a judge verdict: contains attack prompts.
+bench/results/judge_pending.jsonl

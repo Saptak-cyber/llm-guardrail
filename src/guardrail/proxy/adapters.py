@@ -111,6 +111,41 @@ def set_at(payload: dict[str, Any], path: Path, value: str) -> None:
     cursor[path[-1]] = value
 
 
+def get_at(payload: dict[str, Any], path: Path) -> Any:
+    """Read the value at ``path``."""
+    cursor: Any = payload
+    for key in path:
+        cursor = cursor[key]
+    return cursor
+
+
+def last_assistant_index(payload: dict[str, Any]) -> int:
+    """Index in ``messages`` of the latest assistant turn, or -1 if there is none.
+
+    Messages before it are conversation history the gateway has (normally)
+    already scanned on an earlier request; messages after it are new this turn.
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return -1
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            return i
+    return -1
+
+
+def is_history(node: TextNode, last_assistant: int) -> bool:
+    """Whether ``node`` sits before the latest assistant turn."""
+    path = node.path
+    return (
+        len(path) >= 2
+        and path[0] == "messages"
+        and isinstance(path[1], int)
+        and path[1] < last_assistant
+    )
+
+
 def extract_stream_text(event: dict[str, Any], fmt: APIFormat) -> str | None:
     """Pull the incremental text out of one streaming event.
 
