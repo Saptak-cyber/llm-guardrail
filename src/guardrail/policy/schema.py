@@ -167,9 +167,30 @@ class JudgeTierConfig(TierConfig):
     """
 
     model: str = "claude-opus-5"
+    """``provider/model``, for example ``openai/gpt-5-mini``,
+    ``gemini/gemini-flash-latest``, ``openrouter/<org>/<model>`` or
+    ``ollama/llama3.1``. Known providers: anthropic, openai, gemini, openrouter,
+    groq, mistral, deepseek, together, ollama. A bare ``claude-*`` name means
+    Anthropic; any other bare name means OpenAI. The API key is read from the
+    provider's usual environment variable (``OPENAI_API_KEY``, ``GEMINI_API_KEY``
+    ...) -- never from this file."""
+
+    base_url: str | None = None
+    """Override the provider's endpoint. With an unlisted provider, any server
+    speaking the OpenAI Chat Completions format works (vLLM, LM Studio, a gateway)."""
+
+    api_key_env: str | None = None
+    """Name of the environment variable holding the key, when it is not the
+    provider's default. The name goes here; the key itself never does."""
+
+    structured_output: Literal["json_schema", "json_object"] = "json_schema"
+    """OpenAI-compatible providers only. ``json_schema`` asks for strict schema
+    conformance; switch to ``json_object`` for a model that rejects it. The
+    verdict is validated either way, and a malformed one fails open."""
+
     effort: str = "low"
-    """Classification needs little deliberation. ``low`` keeps cost and latency
-    down without changing model tier."""
+    """Anthropic only. Classification needs little deliberation. ``low`` keeps
+    cost and latency down without changing model tier."""
 
     max_tokens: int = Field(default=1024, ge=64)
     timeout_s: float = Field(default=10.0, gt=0)

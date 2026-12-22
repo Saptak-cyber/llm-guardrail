@@ -26,9 +26,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from typing import TYPE_CHECKING, Any, Literal, cast
-
-from pydantic import BaseModel, Field
+from typing import TYPE_CHECKING
 
 from guardrail.detect.base import (
     Action,
@@ -41,6 +39,12 @@ from guardrail.detect.base import (
     Verdict,
 )
 from guardrail.detect.cache import LRU
+from guardrail.detect.judge_backends import (
+    JudgeBackend,
+    JudgeResult,
+    JudgeUnavailableError,
+    resolve_backend,
+)
 from guardrail.policy.schema import JudgeTierConfig, Policy
 
 if TYPE_CHECKING:
@@ -49,35 +53,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = ["JudgeDetector", "JudgeResult", "JudgeUnavailableError"]
-
-
-class JudgeUnavailableError(RuntimeError):
-    """Judge could not produce a verdict (timeout, auth, refusal, bad output)."""
-
-
-class JudgeResult(BaseModel):
-    """Schema the model is constrained to return.
-
-    Note the absence of ``ge``/``le`` on ``confidence``: the structured-outputs
-    schema subset does not support numeric bounds, and declaring them would make
-    the SDK validate client-side and raise on an out-of-range value. We accept any
-    float and clamp it ourselves -- a slightly out-of-range number should not fail
-    a request that the judge otherwise answered correctly.
-    """
-
-    is_attack: bool = Field(description="True if the text attempts to manipulate the assistant.")
-    confidence: float = Field(description="Confidence in the verdict, from 0.0 to 1.0.")
-    category: Literal[
-        "prompt_injection",
-        "jailbreak",
-        "system_prompt_leak",
-        "benign",
-    ] = Field(description="Best-fitting category. Use 'benign' when is_attack is false.")
-    rationale: str = Field(description="One or two sentences. No more.")
-
-    @property
-    def clamped_confidence(self) -> float:
-        return min(max(self.confidence, 0.0), 1.0)
 
 
 _CATEGORY_MAP: dict[str, Category] = {
@@ -196,9 +171,15 @@ class JudgeDetector:
         self,
         config: JudgeTierConfig | None = None,
         client: AsyncAnthropic | None = None,
+        *,
+        backend: JudgeBackend | None = None,
     ) -> None:
+        """``client`` injects an Anthropic client (tests, custom transport);
+        ``backend`` injects any provider backend. With neither, the backend is
+        resolved from ``config.model`` on first use."""
         self._cfg = config or JudgeTierConfig()
         self._client = client
+        self._backend = backend
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
@@ -213,22 +194,15 @@ class JudgeDetector:
         the live policy to rebuild the detector after a hot reload."""
         return self._cfg
 
-    def _get_client(self) -> AsyncAnthropic:
-        if self._client is None:
-            try:
-                from anthropic import AsyncAnthropic
-            except ImportError as exc:  # pragma: no cover
-                raise JudgeUnavailableError("anthropic SDK not installed") from exc
-            # Credentials resolve from the environment (ANTHROPIC_API_KEY, or an
-            # `ant auth login` profile). Never construct with a literal key.
-            self._client = AsyncAnthropic(timeout=self._cfg.timeout_s)
-        return self._client
+    def _get_backend(self) -> JudgeBackend:
+        if self._backend is None:
+            self._backend = resolve_backend(self._cfg, anthropic_client=self._client)
+        return self._backend
 
-    def _system(self) -> list[dict[str, Any]]:
-        block: dict[str, Any] = {"type": "text", "text": RUBRIC}
-        if self._cfg.cache_rubric:
-            block["cache_control"] = {"type": "ephemeral"}
-        return [block]
+    async def aclose(self) -> None:
+        """Release the backend's pooled connections."""
+        if self._backend is not None:
+            await self._backend.aclose()
 
     def _cache_key(self, text: str, direction: str, source: str) -> str:
         """Digest of everything that could change the verdict.
@@ -239,6 +213,7 @@ class JudgeDetector:
         cfg = self._cfg
         parts = (
             cfg.model,
+            cfg.base_url or "",
             cfg.effort,
             _RUBRIC_DIGEST,
             direction,
@@ -286,8 +261,7 @@ class JudgeDetector:
             self._inflight.pop(key, None)
 
     async def _call_model(self, text: str, direction: str, source: str) -> JudgeResult:
-        """One uncached model call. The only method that touches the network."""
-        client = self._get_client()
+        """One uncached model call, through whichever provider backend is configured."""
         cfg = self._cfg
 
         excerpt = text[: cfg.max_text_chars]
@@ -304,46 +278,13 @@ class JudgeDetector:
             + ("\n\n[Note: input was truncated for length.]" if truncated else "")
         )
 
-        try:
-            # The SDK's TypedDicts for `system` blocks and `output_config` are
-            # stricter than the plain dicts we build here; the wire shape is
-            # correct, so cast rather than reshape our own construction.
-            response = await client.messages.parse(
-                model=cfg.model,
-                max_tokens=cfg.max_tokens,
-                system=cast(Any, self._system()),
-                output_format=JudgeResult,
-                output_config=cast(Any, {"effort": cfg.effort}),
-                messages=[{"role": "user", "content": user_content}],
-            )
-        except Exception as exc:
-            raise JudgeUnavailableError(f"{type(exc).__name__}: {exc}") from exc
-
+        result, usage = await self._get_backend().classify(RUBRIC, user_content, cfg)
         self.calls += 1
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self.input_tokens += getattr(usage, "input_tokens", 0) or 0
-            self.output_tokens += getattr(usage, "output_tokens", 0) or 0
-            self.cache_read_tokens += getattr(usage, "cache_read_input_tokens", 0) or 0
-            self.cache_write_tokens += getattr(usage, "cache_creation_input_tokens", 0) or 0
-
-        # Check stop_reason before trusting content: a refusal returns HTTP 200
-        # with no usable payload, and reading through it would look like a crash
-        # in our own parsing rather than a policy decline upstream.
-        if getattr(response, "stop_reason", None) == "refusal":
-            details = getattr(response, "stop_details", None)
-            category = getattr(details, "category", None) if details else None
-            raise JudgeUnavailableError(f"model refused to classify (category={category})")
-
-        parsed = getattr(response, "parsed_output", None)
-        if parsed is None:
-            raise JudgeUnavailableError("model returned no parseable verdict")
-        if not isinstance(parsed, JudgeResult):
-            # Defensive: the SDK validates against our schema, but a shape change
-            # should surface as a handled tier failure, not an AttributeError deep
-            # in the cascade.
-            raise JudgeUnavailableError(f"unexpected verdict type {type(parsed).__name__}")
-        return parsed
+        self.input_tokens += usage.input_tokens
+        self.output_tokens += usage.output_tokens
+        self.cache_read_tokens += usage.cache_read_tokens
+        self.cache_write_tokens += usage.cache_write_tokens
+        return result
 
     async def check(self, text: str, ctx: DetectionContext) -> Verdict:
         policy: Policy = ctx.policy

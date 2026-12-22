@@ -28,3 +28,9 @@ policies/local*.yaml
 bench/results/*.tmp.md
 # Escalated sample text awaiting a judge verdict: contains attack prompts.
 bench/results/judge_pending.jsonl
+
+# macOS Finder metadata
+.DS_Store
+
+# Browser automation output (screenshots, console logs)
+.playwright-mcp/

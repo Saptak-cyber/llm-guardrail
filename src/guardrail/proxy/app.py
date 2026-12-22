@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -36,6 +37,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from guardrail.config import Settings
 from guardrail.detect.base import Action, DetectionContext, Direction, Verdict
 from guardrail.detect.cascade import Cascade, ScanItem
+from guardrail.detect.judge_backends import judge_key_configured
 from guardrail.detect.leak import canary_for, canary_instruction
 from guardrail.obs.events import DecisionEvent, EventFeed
 from guardrail.obs.metrics import Metrics
@@ -120,6 +122,45 @@ _SYSTEM_ROLES = frozenset({"system", "developer"})
 _TOOL_ROLES = frozenset({"tool", "function"})
 
 
+class RateLimiter:
+    """Per-key token bucket for the public demo. In-process and approximate.
+
+    Good enough to stop one visitor from monopolising a small shared instance;
+    not a substitute for a real limiter in front of a production deployment.
+    """
+
+    _MAX_KEYS = 10_000
+
+    def __init__(self, per_minute: int) -> None:
+        self.capacity = float(per_minute)
+        self.refill_per_s = per_minute / 60.0
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        tokens, last = self._buckets.get(key, (self.capacity, now))
+        tokens = min(self.capacity, tokens + (now - last) * self.refill_per_s)
+        if len(self._buckets) >= self._MAX_KEYS and key not in self._buckets:
+            # Bound memory under a flood of distinct addresses: start over rather
+            # than grow without limit. Briefly permissive, never unbounded.
+            self._buckets.clear()
+        if tokens < 1.0:
+            self._buckets[key] = (tokens, now)
+            return False
+        self._buckets[key] = (tokens - 1.0, now)
+        return True
+
+
+def _client_key(request: Request) -> str:
+    # Behind a hosting proxy (as on Hugging Face Spaces) the peer is the proxy, so
+    # use the first X-Forwarded-For hop. It is spoofable, which is acceptable for a
+    # courtesy rate limit and nothing else.
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @dataclass
 class RequestScan:
     """What scanning a request body produced."""
@@ -138,14 +179,15 @@ class Gateway:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or Settings()
         self.store = (
-            PolicyStore.from_path(self.settings.policy_path)
+            PolicyStore.from_path(self.settings.policy_path, self._apply_settings)
             if self.settings.policy_path
-            else PolicyStore.defaults()
+            else PolicyStore(Policy(), transform=self._apply_settings)
         )
         self.cascade = Cascade(self.store)
         self.metrics = Metrics()
         self.feed = EventFeed(maxlen=self.settings.event_feed_size)
         self.client: httpx.AsyncClient | None = None
+        self.limiter = RateLimiter(self.settings.demo_rate_per_minute)
 
         configured = self.settings.canary_secret
         if configured is not None:
@@ -160,6 +202,18 @@ class Gateway:
                 "Set it so every worker plants the same canary and provider prompt "
                 "caching sees one system prompt, not one per worker."
             )
+
+    def _apply_settings(self, policy: Policy) -> Policy:
+        """Deployment settings that win over the policy file, on every (re)load."""
+        judge = policy.judge
+        if self.settings.judge_model:
+            judge = judge.model_copy(update={"model": self.settings.judge_model})
+        if self.settings.demo_mode and judge.enabled and not judge_key_configured(judge):
+            # A public demo with no key would fail open on every escalation and
+            # mark every such result "degraded". Say so once, up front.
+            logger.warning("demo mode: no API key for judge model %r; judge disabled", judge.model)
+            judge = judge.model_copy(update={"enabled": False})
+        return policy if judge is policy.judge else policy.model_copy(update={"judge": judge})
 
     def upstream_base(self, fmt: APIFormat) -> str:
         return (
@@ -260,6 +314,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await gw.store.stop_watching()
+            # getattr: tests swap in stub judges that hold no connections.
+            close_judge = getattr(gw.cascade.judge, "aclose", None)
+            if close_judge is not None:
+                await close_judge()
             if gw.client is not None:
                 await gw.client.aclose()
 
@@ -319,10 +377,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         judge where input text came from; ``system_prompt`` enables overlap leak
         detection on output text.
         """
+        if s.demo_mode and not gw.limiter.allow(_client_key(request)):
+            return JSONResponse(
+                status_code=429,
+                content={"error": "rate limit: try again in a few seconds"},
+                headers={"retry-after": "5"},
+            )
         body = await request.json()
         text = body.get("text")
         if not isinstance(text, str):
             return JSONResponse(status_code=400, content={"error": "field 'text' must be a string"})
+        if s.demo_mode and len(text) > s.demo_max_chars:
+            return JSONResponse(
+                status_code=413,
+                content={"error": f"demo accepts up to {s.demo_max_chars} characters"},
+            )
 
         direction = Direction.OUTPUT if body.get("direction") == "output" else Direction.INPUT
         request_id = str(uuid.uuid4())
@@ -372,6 +441,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- proxy routes -------------------------------------------------------
 
     async def handle(request: Request, fmt: APIFormat, upstream_path: str) -> Response:
+        if s.demo_mode:
+            # A public demo must not forward traffic anywhere: it would be an open
+            # relay for anyone's API key, on someone else's server.
+            return JSONResponse(
+                status_code=403,
+                content={"error": "proxy routes are disabled in demo mode; use /v1/scan"},
+            )
         request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
 
         raw = await request.body()
@@ -474,17 +550,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             return HTMLResponse(DASHBOARD_HTML)
 
-        @app.get("/", response_class=PlainTextResponse)
-        async def root() -> str:
-            return (
-                "llm-guardrail\n\n"
-                "POST /v1/messages          Anthropic-compatible proxy\n"
-                "POST /v1/chat/completions  OpenAI-compatible proxy\n"
-                "POST /v1/scan              detection only (no upstream, no key)\n"
-                "GET  /dashboard            live decision feed\n"
-                "GET  /metrics              Prometheus\n"
-                "GET  /healthz /readyz      health\n"
-            )
+    # -- playground ---------------------------------------------------------
+
+    @app.get("/playground", response_class=HTMLResponse)
+    async def playground() -> HTMLResponse:
+        from guardrail.obs.playground import PLAYGROUND_HTML
+
+        return HTMLResponse(PLAYGROUND_HTML)
+
+    @app.get("/", response_model=None)
+    async def root() -> HTMLResponse | PlainTextResponse:
+        if s.demo_mode:
+            return await playground()
+        return PlainTextResponse(
+            "llm-guardrail\n\n"
+            "POST /v1/messages          Anthropic-compatible proxy\n"
+            "POST /v1/chat/completions  OpenAI-compatible proxy\n"
+            "POST /v1/scan              detection only (no upstream, no key)\n"
+            "GET  /playground           try detection in the browser\n"
+            "GET  /dashboard            live decision feed\n"
+            "GET  /metrics              Prometheus\n"
+            "GET  /healthz /readyz      health\n"
+        )
 
     return app
 

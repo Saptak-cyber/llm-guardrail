@@ -18,9 +18,19 @@ Two steps:
         metrics, which tier decided, the escalation rate, and why attacks were
         missed.
 
-Verdict file: bench/results/judge_verdicts_<corpus>.jsonl, one object per line:
+Or let a real model answer, with any provider (see guardrail.detect.judge_backends):
+
+    OPENAI_API_KEY=... uv run python -m bench.judge_replay live primary --model openai/gpt-5-mini
+        Runs the cascade with the real judge and records every verdict, so an
+        interrupted run resumes where it stopped and later scoring is free:
+
+    uv run python -m bench.judge_replay score primary --model openai/gpt-5-mini
+
+Verdict files, one object per line:
+    bench/results/judge_verdicts_<corpus>.jsonl           (out-of-band, e.g. subagents)
+    bench/results/judge_verdicts_<corpus>_<model>.jsonl   (recorded by `live`)
     {"id": ..., "is_attack": bool, "confidence": float, "category": ..., "rationale": ...}
-The id is ``text_id(text)``. The file holds no sample text, so it is safe to commit.
+The id is ``text_id(text)``. The files hold no sample text, so they are safe to commit.
 """
 
 from __future__ import annotations
@@ -29,6 +39,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -51,8 +62,11 @@ def text_id(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def verdict_path(corpus: str) -> Path:
-    return RESULTS / f"judge_verdicts_{corpus}.jsonl"
+def verdict_path(corpus: str, model: str | None = None) -> Path:
+    if model is None:
+        return RESULTS / f"judge_verdicts_{corpus}.jsonl"
+    slug = re.sub(r"[^A-Za-z0-9.-]+", "-", model).strip("-")
+    return RESULTS / f"judge_verdicts_{corpus}_{slug}.jsonl"
 
 
 class FileJudge(JudgeDetector):
@@ -74,6 +88,43 @@ class FileJudge(JudgeDetector):
         return answer
 
 
+class RecordingJudge(JudgeDetector):
+    """Answers from the file when it can; otherwise asks the real model and records.
+
+    Recording happens per verdict, so a run stopped by a rate limit or Ctrl-C loses
+    nothing, and the next run resumes. Failures (refusals, timeouts) are not
+    recorded: the cascade fails open on them, as in production, and a rerun retries.
+    """
+
+    def __init__(
+        self, config: JudgeTierConfig, answers: dict[str, JudgeResult], path: Path
+    ) -> None:
+        super().__init__(config)
+        self.answers = answers
+        self.missing: dict[str, str] = {}
+        self.answered = 0
+        self.path = path
+        self.live_calls = 0
+        self.failures: Counter[str] = Counter()
+
+    async def _call_model(self, text: str, direction: str, source: str) -> JudgeResult:
+        tid = text_id(text)
+        cached = self.answers.get(tid)
+        if cached is not None:
+            self.answered += 1
+            return cached
+        try:
+            result = await super()._call_model(text, direction, source)
+        except JudgeUnavailableError as exc:
+            self.failures[str(exc)[:80]] += 1
+            raise
+        self.live_calls += 1
+        self.answers[tid] = result
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"id": tid, **result.model_dump()}) + "\n")
+        return result
+
+
 def load_answers(path: Path) -> dict[str, JudgeResult]:
     answers: dict[str, JudgeResult] = {}
     if not path.exists():
@@ -85,13 +136,21 @@ def load_answers(path: Path) -> dict[str, JudgeResult]:
     return answers
 
 
-async def run(mode: str, corpus_name: str, limit: int | None) -> int:
+async def run(mode: str, corpus_name: str, limit: int | None, model: str | None = None) -> int:
     RESULTS.mkdir(parents=True, exist_ok=True)
-    policy = Policy(
-        classifier=ClassifierTierConfig(enabled=True),
-        judge=JudgeTierConfig(enabled=True),
+    if mode == "live" and model is None:
+        print("live mode needs --model, e.g. --model openai/gpt-5-mini", file=sys.stderr)
+        return 2
+    judge_cfg = JudgeTierConfig(enabled=True)
+    if model is not None:
+        judge_cfg = judge_cfg.model_copy(update={"model": model})
+    policy = Policy(classifier=ClassifierTierConfig(enabled=True), judge=judge_cfg)
+    path = verdict_path(corpus_name, model)
+    judge: FileJudge | RecordingJudge = (
+        RecordingJudge(policy.judge, load_answers(path), path)
+        if mode == "live"
+        else FileJudge(policy.judge, load_answers(path))
     )
-    judge = FileJudge(policy.judge, load_answers(verdict_path(corpus_name)))
     cascade = Cascade(PolicyStore(policy), judge=judge)
 
     corpus = load_corpus(corpus_name, limit=limit)
@@ -139,21 +198,33 @@ async def run(mode: str, corpus_name: str, limit: int | None) -> int:
     print(f"decided_by={dict(stats.decided_by)}  escalation_rate={stats.escalation_rate:.3f}")
     cache_hits = judge.usage_stats.get("verdict_cache_hits", 0)
     print(f"judge: answered={judge.answered}  verdict_cache_hits={cache_hits}")
-    if judge.missing:
+    if isinstance(judge, RecordingJudge):
+        print(f"live model calls: {judge.live_calls} (recorded to {judge.path})")
+        for reason, n in judge.failures.most_common(5):
+            print(f"  judge failed open {n}x: {reason}")
+        await judge.aclose()
+    if judge.missing and not isinstance(judge, RecordingJudge):
         print(f"WARNING: {len(judge.missing)} escalations had no verdict; run `collect` first")
     print("missed attacks by cause:")
     for cause, n in misses.most_common():
         print(f"  {n:5d}  {cause}")
-    return 1 if judge.missing else 0
+    failed = judge.failures if isinstance(judge, RecordingJudge) else judge.missing
+    return 1 if failed else 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Full-cascade accuracy with a replayed judge.")
-    parser.add_argument("mode", choices=["collect", "score"])
+    parser.add_argument("mode", choices=["collect", "score", "live"])
     parser.add_argument("corpus", nargs="?", default="primary")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="judge model, provider/name (e.g. openai/gpt-5-mini). Required for live; "
+        "with score, replays that model's recorded verdicts.",
+    )
     args = parser.parse_args()
-    return asyncio.run(run(args.mode, args.corpus, args.limit))
+    return asyncio.run(run(args.mode, args.corpus, args.limit, args.model))
 
 
 if __name__ == "__main__":

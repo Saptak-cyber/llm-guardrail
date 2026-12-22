@@ -1,10 +1,10 @@
 [project]
 name = "llm-guardrail"
-version = "0.1.0"
+version = "0.2.0"
 description = "Security guardrail middleware for LLM applications: prompt-injection detection, reversible PII redaction, and bidirectional filtering."
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 
 dependencies = [
     "fastapi>=0.115",
@@ -76,6 +76,9 @@ ignore = [
 # contain real Cyrillic/fullwidth/zero-width characters to be meaningful.
 "src/guardrail/detect/normalize.py" = ["RUF001", "RUF002", "RUF003"]
 "src/guardrail/detect/tier1_rules.py" = ["RUF001", "RUF002", "RUF003"]
+# Embedded single-file HTML pages: prose, JS strings and data URIs read better unwrapped.
+"src/guardrail/obs/playground.py" = ["E501"]
+"src/guardrail/obs/dashboard.py" = ["E501"]
 "bench/corpus.py" = ["RUF001", "RUF002", "RUF003", "S101"]
 "tests/*" = [
     "RUF001", "RUF002", "RUF003",

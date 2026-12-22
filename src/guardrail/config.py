@@ -56,4 +56,23 @@ class Settings(BaseSettings):
     provider's prompt cache sees several prefixes instead of one. A SecretStr so
     it never appears in a settings repr or a traceback."""
 
+    judge_model: str | None = None
+    """Override the policy's ``judge.model`` (``GUARDRAIL_JUDGE_MODEL``), e.g.
+    ``openai/gpt-5-mini``. Lets a container pick its judge provider from the
+    environment alongside the provider's API key, without editing the policy."""
+
+    demo_mode: bool = False
+    """Public-demo hardening (``GUARDRAIL_DEMO_MODE``). Disables the proxy routes, so
+    a public URL is never an open relay; serves the playground at ``/``;
+    rate-limits and size-caps ``/v1/scan``; and turns the judge off at startup
+    when no key for its provider is configured, instead of failing open on every
+    escalation."""
+
+    demo_rate_per_minute: int = Field(default=20, ge=1)
+    """``/v1/scan`` requests per minute per client IP, in demo mode."""
+
+    demo_max_chars: int = Field(default=4000, ge=1)
+    """Largest ``text`` accepted by ``/v1/scan`` in demo mode. Bounds the Tier-2
+    work (about one model window) a single anonymous request can cause."""
+
     log_level: str = "INFO"

@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.coverage
+.playwright-mcp
+.DS_Store
+**/__pycache__
+tests
+bench
+docs
+deploy
+scripts
+.env

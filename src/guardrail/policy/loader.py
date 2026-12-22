@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -67,17 +68,29 @@ class PolicyStore:
     and Tier 3's new one would be genuinely hard to debug.
     """
 
-    def __init__(self, policy: Policy, path: Path | None = None) -> None:
-        self._policy = policy
+    def __init__(
+        self,
+        policy: Policy,
+        path: Path | None = None,
+        transform: Callable[[Policy], Policy] | None = None,
+    ) -> None:
+        """``transform`` is applied to every policy this store installs from a
+        file -- the initial one and every reload. Deployment settings that must
+        win over the file (``GUARDRAIL_JUDGE_MODEL``, demo-mode limits) go there,
+        so a hot reload cannot silently undo them."""
+        self._transform = transform
+        self._policy = transform(policy) if transform else policy
         self._path = path
         self._task: asyncio.Task[None] | None = None
         self._generation = 0
         self.reload_failures = 0
 
     @classmethod
-    def from_path(cls, path: str | Path) -> PolicyStore:
+    def from_path(
+        cls, path: str | Path, transform: Callable[[Policy], Policy] | None = None
+    ) -> PolicyStore:
         p = Path(path)
-        return cls(load_policy(p), p)
+        return cls(load_policy(p), p, transform)
 
     @classmethod
     def defaults(cls) -> PolicyStore:
@@ -87,6 +100,14 @@ class PolicyStore:
     @property
     def current(self) -> Policy:
         return self._policy
+
+    def set_current(self, policy: Policy) -> None:
+        """Install ``policy`` programmatically, without touching the file.
+
+        Used by tests and embedders. Not passed through ``transform``, and does
+        not bump ``generation``, which counts reloads from disk.
+        """
+        self._policy = policy
 
     @property
     def generation(self) -> int:
@@ -112,7 +133,7 @@ class PolicyStore:
             )
             return False
 
-        self._policy = candidate
+        self._policy = self._transform(candidate) if self._transform else candidate
         self._generation += 1
         logger.info("policy reloaded: name=%s generation=%d", candidate.name, self._generation)
         return True

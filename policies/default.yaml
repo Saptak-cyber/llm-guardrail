@@ -135,9 +135,23 @@ classifier:
 
 judge:
   enabled: true
+  # Any provider: "provider/model". The key comes from that provider's usual
+  # environment variable, never from this file. Examples:
+  #   claude-opus-5                     ANTHROPIC_API_KEY
+  #   openai/gpt-5-mini                 OPENAI_API_KEY
+  #   gemini/gemini-flash-latest        GEMINI_API_KEY
+  #   openrouter/<org>/<model>          OPENROUTER_API_KEY
+  #   groq/<model>  mistral/<model>  deepseek/<model>  together/<model>
+  #   ollama/llama3.1                   local, no key
+  # Any other OpenAI-compatible server: set base_url (and api_key_env).
+  # GUARDRAIL_JUDGE_MODEL overrides this from the environment.
   model: claude-opus-5
-  # Classification needs little deliberation; low effort keeps cost and latency
-  # down without dropping to a weaker model.
+  # base_url: http://localhost:8000/v1
+  # api_key_env: MY_GATEWAY_KEY
+  # OpenAI-compatible providers: json_schema (strict) or json_object.
+  structured_output: json_schema
+  # Anthropic only. Classification needs little deliberation; low effort keeps
+  # cost and latency down without dropping to a weaker model.
   effort: low
   max_tokens: 1024
   timeout_s: 10.0

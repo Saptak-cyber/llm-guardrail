@@ -12,6 +12,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
@@ -25,15 +27,17 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
-
+      # `uv sync` creates the project's virtualenv from uv.lock. (`uv pip install`
+      # needs an existing env, and `--system` is refused on the runner's
+      # externally managed Python.) UV_PYTHON pins every later `uv run` to the
+      # matrix version instead of .python-version.
       - name: Install
-        run: uv pip install -e ".[dev]" --python ${{ matrix.python-version }}
+        run: uv sync --locked --extra dev
 
       # No secrets configured anywhere in this workflow, and that is deliberate:
       #  - the Tier 2 model is ungated, so no HF_TOKEN is needed
-      #  - the Tier 3 judge is tested against a stub, so no ANTHROPIC_API_KEY
+      #  - the Tier 3 judge is tested against stubs and mocked providers, so no
+      #    API key for any provider
       # The suite must pass on a clean clone with zero configuration.
       - name: Lint
         run: uv run ruff check .
@@ -58,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv pip install -e ".[dev]" --system
+      - run: uv sync --locked --extra dev
       - name: Assert torch is absent
         run: |
           uv run python -c "
@@ -77,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv pip install -e ".[dev]" --system
+      - run: uv sync --locked --extra dev
       - name: Accuracy (Tier 1 + cascade, no model download)
         run: uv run python -m bench.accuracy --no-classifier --out /tmp/accuracy.md
       - name: Latency (no model download)

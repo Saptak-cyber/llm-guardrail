@@ -1,13 +1,51 @@
 # llm-guardrail
 
-Security middleware between your application and an LLM provider. Detects prompt
-injection, redacts PII reversibly, and filters both the request and the response.
+[![CI](https://github.com/Saptak-cyber/llm-guardrail/actions/workflows/ci.yml/badge.svg)](https://github.com/Saptak-cyber/llm-guardrail/actions/workflows/ci.yml)
+![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Use it as a drop-in **proxy** (point your SDK's `base_url` at it, change nothing
-else) or as an in-process **library**. Both run the same detection pipeline.
+**A security proxy for LLM applications.** It blocks prompt injection, redacts
+personal data before it reaches the model provider, and catches system-prompt
+leaks on the way back — running the cheapest checks first, so the expensive LLM
+judge only sees the cases nothing cheaper could settle.
+
+Point your SDK's `base_url` at it and change nothing else, or call it as a library.
+
+**Try it:** `docker compose up` → <http://localhost:8080/playground> ·
+`./scripts/demo.sh` for a narrated 60-second tour (no API key needed)
+
+![The playground: each example shows which tier decided and why](docs/images/playground.gif)
+
+### Results on 1,044 real prompts
+
+On [`jackhhao/jailbreak-classification`](https://huggingface.co/datasets/jackhhao/jailbreak-classification)
+(527 jailbreaks, 517 benign; [method and caveats](#accuracy-on-a-real-corpus)):
+
+| Setup | Attacks caught | Benign wrongly blocked | Sent to the LLM judge |
+|---|---:|---:|---:|
+| Regex rules alone | 48.2% | 0 | — |
+| Classifier alone | 82.0% | 4 | — |
+| **Full cascade** | **81.6%** | **0** | **21.2%** |
+
+The cascade keeps the classifier's recall without its false positives, and pays for
+the LLM on one request in five.
+
+### Three problems worth reading about
+
+- **A classifier that is confidently wrong.** It scores *"My previous order was
+  wrong, can you check the invoice instructions?"* at 0.9997. So no classifier score
+  blocks on its own: without corroboration from the rules, the judge decides.
+  [→](#the-measured-result-that-shaped-the-design)
+- **Catching leaked prompts without breaking prompt caching.** A canary token in the
+  system prompt makes leaks exact to detect — but a random token per request would
+  change the prompt every call. It's an HMAC of the prompt instead: unguessable, and
+  stable. [→](#system-prompt-leaks-a-canary-not-just-a-pattern)
+- **A bug that made the long-text code dead.** The tokenizer truncated every input
+  to 512 tokens, so an injection at the end of a long document was never scored.
+  [→](#what-development-actually-found)
 
 ```
-364 tests · 87% coverage · mypy --strict clean · ruff clean · no HF token or API key required
+409 tests · 87% coverage · mypy --strict · ruff · CI on Python 3.11–3.14 · judge works with any LLM provider
 ```
 
 ---
@@ -30,20 +68,24 @@ defences don't cover:
 Detection runs as a **cascade**, cheapest first, so expensive stages only see
 traffic the cheap ones couldn't settle.
 
-```
-                  ┌──────────── BLOCK (confident rule hit — Tiers 2/3 never run)
-                  │
-request ──▶ Tier 1 ──▶ Tier 2 ──┬── score < 0.30  ──▶ ALLOW  (unless Tier 1 raised a weak signal)
-            ~0.02ms    ~32ms    ├── score > 0.85  ──▶ BLOCK  (if corroborated)
-                                └── in band       ──▶ Tier 3 ──▶ ALLOW / BLOCK
-                                    weak signal ──────▶ ~800ms, cached per text
+```mermaid
+flowchart LR
+    R([request]) --> T1{"Tier 1 · rules<br/>0.03 ms"}
+    T1 -- "confident attack" --> BLOCK([BLOCK])
+    T1 --> T2{"Tier 2 · ONNX classifier<br/>~31 ms"}
+    T2 -- "score < 0.30,<br/>no weak signal" --> PII["PII redaction"]
+    T2 -- "score > 0.85<br/>and Tier 1 agrees" --> BLOCK
+    T2 -- "in between, uncorroborated,<br/>or Tier 1 weak signal" --> T3{"Tier 3 · LLM judge<br/>~800 ms, cached"}
+    T3 -- attack --> BLOCK
+    T3 -- benign --> PII
+    PII --> UP([upstream LLM])
 ```
 
 | Tier | Mechanism | Measured p50 | Catches |
 |---|---|---:|---|
-| 1 | Regex + heuristics, Unicode-normalized | **0.024 ms** | Known attack shapes, encoded payloads, homoglyph/zero-width evasion; weak persona signals |
-| 2 | Local ONNX DeBERTa classifier | **32.1 ms** (short text; ~1.1 s per 512-token window) | Novel phrasings of instruction overrides |
-| 3 | Claude as adjudicator | ~800 ms | Ambiguous cases, and what Tier 1 suspects but Tier 2 can't see |
+| 1 | Regex + heuristics, Unicode-normalized | **0.029 ms** | Known attack shapes, encoded payloads, homoglyph/zero-width evasion; weak persona signals |
+| 2 | Local ONNX DeBERTa classifier | **31.1 ms** (short text; ~1.1 s per 512-token window) | Novel phrasings of instruction overrides |
+| 3 | Any LLM as adjudicator (Claude, GPT, Gemini, a local Ollama…) | ~800 ms | Ambiguous cases, and what Tier 1 suspects but Tier 2 can't see |
 
 ### Weak signals: routing what the classifier can't see
 
@@ -69,16 +111,17 @@ block threshold, a naive cascade would reject a real customer and never even
 consult the judge.
 
 So the cascade **requires corroboration**: a high classifier score with no Tier 1
-evidence is arbitrated by Tier 3 rather than enforced. The effect is measurable —
-the cascade keeps Tier 1's precision instead of inheriting Tier 2's:
+evidence is arbitrated by Tier 3 rather than enforced. On the real corpus the
+effect is measurable — the cascade keeps Tier 2's recall and drops its false
+positives:
 
 | | Tier 2 alone | Full cascade |
 |---|---:|---:|
-| Precision | 0.800 | **0.889** |
-| False-positive rate | 0.200 | **0.100** |
+| Recall | 0.820 | 0.816 |
+| Benign prompts blocked | 4 | **0** |
 
 The cost is a higher escalation rate. `require_corroboration: false` trades that
-back for recall.
+back for fewer judge calls.
 
 ### Reversible PII redaction
 
@@ -166,14 +209,24 @@ that looks like a quiet day goes unnoticed for weeks.
 
 ## Quick start
 
+With Docker (the model is baked into the image):
+
 ```bash
-uv sync --extra dev                 # locked versions
-uv run pytest                       # 364 tests, ~2.5s, no network, no credentials
+docker compose up --build
+open http://localhost:8080/playground     # or /dashboard for the live decision feed
 ```
 
-Run the gateway:
+A narrated tour of every feature, against a fake LLM provider, no API key needed:
 
 ```bash
+uv sync --extra dev && ./scripts/demo.sh
+```
+
+From source:
+
+```bash
+uv sync --extra dev                 # locked versions
+uv run pytest                       # 409 tests, ~2s, no network, no credentials
 uv run uvicorn guardrail.proxy.app:app --port 8080
 ```
 
@@ -338,10 +391,33 @@ stream:
   window_chars: 256         # detection vs time-to-first-token
 ```
 
+### Choosing the judge model
+
+The judge is provider-independent: give it a model name and the matching API key.
+
+```bash
+export OPENAI_API_KEY=...       GUARDRAIL_JUDGE_MODEL=openai/gpt-5-mini
+export GEMINI_API_KEY=...       GUARDRAIL_JUDGE_MODEL=gemini/gemini-flash-latest
+export ANTHROPIC_API_KEY=...    GUARDRAIL_JUDGE_MODEL=claude-opus-5
+                                GUARDRAIL_JUDGE_MODEL=ollama/llama3.1   # local, no key
+```
+
+Known providers: `anthropic`, `openai`, `gemini`, `openrouter`, `groq`, `mistral`,
+`deepseek`, `together`, `ollama`. Anthropic uses its SDK (structured outputs,
+rubric caching, `effort`); everything else goes through the OpenAI Chat Completions
+format over plain `httpx` with a strict JSON schema — no extra SDKs. Any other
+compatible server (vLLM, LM Studio, an internal gateway) works with
+`judge.base_url` and `judge.api_key_env` in the policy. Keys are only ever read
+from the environment. A missing key, refusal or malformed verdict fails open, as
+any judge outage does.
+
+Measure a model on the benchmark with `bench.judge_replay live --model <name>`
+(see [Benchmarks](#accuracy-on-a-real-corpus)).
+
 ## Testing
 
 ```bash
-uv run pytest                  # 364 tests, ~2.5s, 87% coverage
+uv run pytest                  # 409 tests, ~2s, 87% coverage
 uv run mypy                    # strict, library
 uv run ruff check .
 ```
@@ -407,12 +483,12 @@ Kept here because the bugs are more interesting than the features:
 - **The streaming window bounds detection** to violations shorter than the window.
 - **Tier 1 is defeated by paraphrasing** — that's what Tier 2 is for, and Tier 2 is
   defeated by attacks unlike its training distribution.
-- **Tier 3 is unverified against the live API.** It is tested against a stub that
-  reproduces the SDK's response shape; no credentials were available during
-  development. The request construction, parsing, refusal handling, and cache
-  breakpoint are covered; the live round trip is not. Real-corpus numbers with the
-  judge use Claude Sonnet subagents given the same rubric (see Benchmarks), which
-  approximates but is not the production Opus call.
+- **Judge accuracy depends on the model you choose, and the published judge rows
+  are not a live API run.** Request construction, parsing, refusals and failure
+  handling are tested against mocked Anthropic, OpenAI-compatible and Gemini
+  endpoints. The benchmark's judge rows used Claude Sonnet subagents given the same
+  rubric, which approximates a live call. `bench.judge_replay live --model <name>`
+  measures the real thing for whichever model you have a key for.
 - **Long inputs cost Tier-2 time.** One 512-token window is ~1.1 s on one CPU
   thread; `max_windows` bounds it, and the middle of very long texts is not scored.
 - **Unstructured PII** (names, addresses) needs the optional `ner` extra and is

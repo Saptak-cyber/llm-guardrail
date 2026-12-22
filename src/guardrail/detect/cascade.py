@@ -162,6 +162,14 @@ def _error_verdict(tier: Tier, on_error: OnError, exc: BaseException) -> Verdict
     )
 
 
+async def _close_later(judge: JudgeDetector, delay_s: float) -> None:
+    await asyncio.sleep(delay_s)
+    try:
+        await judge.aclose()
+    except Exception:
+        logger.debug("closing a replaced judge failed", exc_info=True)
+
+
 def _rebuild_key(config: Any) -> Any:
     """The part of a tier config that determines what its detector computes."""
     if config is None:
@@ -194,6 +202,9 @@ class Cascade:
         # injected detector (a test stub, a replay judge) belongs to the caller.
         self._owns_classifier = classifier is None
         self._owns_judge = judge is None
+        # Strong references to fire-and-forget cleanup tasks, so they are not
+        # garbage-collected before they run.
+        self._background: set[asyncio.Task[None]] = set()
 
     @property
     def policy(self) -> Policy:
@@ -309,7 +320,18 @@ class Cascade:
             getattr(self.judge, "config", None)
         ):
             logger.info("judge config changed; rebuilding Tier 3 detector")
-            self.judge = JudgeDetector(policy.judge)
+            old_judge, self.judge = self.judge, JudgeDetector(policy.judge)
+            # Release the old backend's pooled connections without blocking this
+            # request. httpx's aclose() does not wait for in-flight calls, so wait
+            # out one judge timeout first: any call still running is done by then.
+            try:
+                task = asyncio.get_running_loop().create_task(
+                    _close_later(old_judge, old_judge.config.timeout_s)
+                )
+                self._background.add(task)
+                task.add_done_callback(self._background.discard)
+            except RuntimeError:
+                pass  # no running loop (sync caller); the connections are GC'd
 
     # -- input path ---------------------------------------------------------
 
